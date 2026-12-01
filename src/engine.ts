@@ -262,10 +262,11 @@ export class Engine {
       .filter((p): p is number => typeof p === 'number'))];
     for (let i = 0; i < max && !interp; i++) {
       try {
-        const res = await this.interpreter.interpret({ freshText: fresh, campaign: camp.name, deliverables: inv.deliverables, outstandingOfferInr: inv.last_offer_paise !== null ? formatInr(inv.last_offer_paise) : null, offeredPaise: offered }, { avoid });
+        const res = await this.interpreter.interpret({ freshText: fresh, campaign: camp.name, deliverables: inv.deliverables, postDeadline: inv.post_deadline,
+          outstandingOfferInr: inv.last_offer_paise !== null ? formatInr(inv.last_offer_paise) : null, offeredPaise: offered }, { avoid });
         attempts += res.attempts; raw = res.raw;
         if (res.model) adapter = `${this.interpreter.name}:${res.model}`;
-        const v = validateExtraction(res.raw, fresh, offered);
+        const v = validateExtraction(res.raw, fresh, offered, { deliverables: inv.deliverables, postDeadline: inv.post_deadline });
         if (v.ok) interp = v.value; else { err = v.error; if (res.model) avoid.push(res.model); }
       } catch (e) { attempts++; err = (e as Error).message; break; } // adapter already went through every model
     }

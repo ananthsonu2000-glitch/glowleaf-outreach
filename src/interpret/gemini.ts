@@ -30,6 +30,10 @@ Rules:
 - assent.present=true only when the creator says yes / agrees. assent.unconditional=false if the yes depends on anything (if/provided/but/subject to) or comes with a different fee.
 - assent.refers_to_last_offer=true only when a bare yes ("Yes, agreed") answers the outstanding offer without naming a different amount.
 - material_conditions: exclusivity (EXCLUSIVITY), reuse of content in ads / paid usage / whitelisting (AD_REUSE), payment timing (PAYMENT_TERMS), date changes (TIMELINE_CHANGE), changes to deliverables (DELIVERABLE_CHANGE), any other term needing a business decision (OTHER). Include questions about these, e.g. "Do you require exclusivity?".
+  Repeating or confirming OUR OWN terms is NOT a condition. "I'd love to do the 1 Reel and 2 Stories with the 2026-12-15
+  deadline, but I'd like ₹10,000" is a fee request only: no TIMELINE_CHANGE, no DELIVERABLE_CHANGE.
+  TIMELINE_CHANGE only when they ask for a different date or more time to post; DELIVERABLE_CHANGE only when they ask
+  to change what is delivered.
 - fee_ambiguous=true only when the creator's position is genuinely unclear after reading for context: e.g. a bare range with no indication of what they'd accept ("12-15k"), "maybe 12, maybe 15, not sure", non-rupee currencies, or numbers you cannot read.
 - opt_out: the creator asks not to be emailed/contacted again.
 - decline: the creator refuses. unconditional=false if the refusal depends on a condition.
@@ -69,6 +73,7 @@ export class GeminiInterpreter implements Interpreter {
     const user = [
       `Campaign: ${ctx.campaign}`,
       `Deliverables: ${ctx.deliverables}`,
+      `Posting deadline we offered: ${ctx.postDeadline ?? 'not stated'}`,
       `Outstanding offer already sent to this creator: ${ctx.outstandingOfferInr ?? 'none'}`,
       `All fees already offered to this creator: ${ctx.offeredPaise?.length ? ctx.offeredPaise.map(formatInr).join(', ') : 'none'}`,
       '',

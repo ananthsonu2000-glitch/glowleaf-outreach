@@ -27,6 +27,40 @@ const CONDITION_RE: [ConditionKind, RegExp][] = [
   ['PAYMENT_TERMS', /\b(advance|upfront|up-front|payment terms|net ?\d{1,2}|paid within)\b/i],
 ];
 
+/** Our own terms, as offered to this creator, so a reply that merely repeats them is not read as a change. */
+export interface OurTerms { deliverables?: string; postDeadline?: string }
+
+const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+const CHANGE_DATE = /\b(extend\w*|later|earlier|push\w*|move\w*|shift\w*|delay\w*|postpone\w*|reschedul\w*|chang\w*|instead|rather|after|before|more time|another date|different date|new date|can'?t|cannot|won'?t|not able|unable|difficult|tight|until)\b/i;
+const CHANGE_SCOPE = /\b(instead|only|rather|swap\w*|replac\w*|chang\w*|fewer|less|more|extra|additional|add\w*|without|skip\w*|reduc\w*|just|drop\w*|can'?t|cannot|won'?t|not able|unable)\b/i;
+
+/** Day-month pairs mentioned in text: ISO dates, "15 December", "Dec 15th". */
+function datesIn(text: string): string[] {
+  const out: string[] = [];
+  for (const m of text.matchAll(/\b(\d{4})-(\d{2})-(\d{2})\b/g)) out.push(`${Number(m[3])}-${Number(m[2])}`);
+  for (const m of text.matchAll(/\b(\d{1,2})(?:st|nd|rd|th)?\s+(?:of\s+)?([a-z]{3})[a-z]*\b/gi)) { const mo = MONTHS.indexOf(m[2].toLowerCase()); if (mo >= 0) out.push(`${Number(m[1])}-${mo + 1}`); }
+  for (const m of text.matchAll(/\b([a-z]{3})[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?\b/gi)) { const mo = MONTHS.indexOf(m[1].toLowerCase()); if (mo >= 0) out.push(`${Number(m[2])}-${mo + 1}`); }
+  return out;
+}
+
+/**
+ * A "condition" that only repeats our own deadline or deliverables ("happy to do the 1 Reel and 2 Stories with the
+ * 2026-12-15 deadline") is not a change request. Deliberately narrow: it must contain our own term, name no other
+ * date, and use no change words; anything else stays a condition and is escalated.
+ */
+function echoesOurTerms(kind: ConditionKind, evidence: string, ours: OurTerms): boolean {
+  if (kind === 'TIMELINE_CHANGE' && ours.postDeadline) {
+    const [, mm, dd] = ours.postDeadline.split('-').map(Number);
+    const ourDate = `${dd}-${mm}`;
+    const dates = datesIn(evidence);
+    return dates.includes(ourDate) && dates.every(d => d === ourDate) && !CHANGE_DATE.test(evidence);
+  }
+  if (kind === 'DELIVERABLE_CHANGE' && ours.deliverables) {
+    return normSpace(evidence).toLowerCase().includes(normSpace(ours.deliverables).toLowerCase()) && !CHANGE_SCOPE.test(evidence);
+  }
+  return false;
+}
+
 function spanOk(span: string | null | undefined, fresh: string): span is string {
   if (!span || !span.trim()) return false;
   return normSpace(fresh).includes(normSpace(span));
@@ -42,7 +76,7 @@ function sentenceAround(fresh: string, re: RegExp): string {
 }
 
 /** @param offeredPaise fees Glowleaf has already put to this creator; repeating one is quoting us, not a new figure. */
-export function validateExtraction(raw: unknown, fresh: string, offeredPaise: number[] = []):
+export function validateExtraction(raw: unknown, fresh: string, offeredPaise: number[] = [], ours: OurTerms = {}):
   { ok: true; value: Interpretation; extraction: Extraction } | { ok: false; error: string } {
   const parsed = ExtractionSchema.safeParse(raw);
   if (!parsed.success) return { ok: false, error: `schema: ${parsed.error.issues.slice(0, 3).map(i => `${i.path.join('.')} ${i.message}`).join('; ')}` };
@@ -63,8 +97,9 @@ export function validateExtraction(raw: unknown, fresh: string, offeredPaise: nu
 
   // Conditions
   for (const c of x.material_conditions) {
-    if (spanOk(c.evidence, fresh)) out.conditions.push({ kind: c.kind, evidence: c.evidence });
-    else notes.push(`condition ${c.kind} without verbatim evidence: ignored`);
+    if (!spanOk(c.evidence, fresh)) { notes.push(`condition ${c.kind} without verbatim evidence: ignored`); continue; }
+    if (echoesOurTerms(c.kind, c.evidence, ours)) { notes.push(`${c.kind} only repeats our own terms ("${c.evidence}"): not a change request`); continue; }
+    out.conditions.push({ kind: c.kind, evidence: c.evidence });
   }
   for (const [kind, re] of CONDITION_RE) {
     if (re.test(fresh) && !out.conditions.some(c => c.kind === kind)) {

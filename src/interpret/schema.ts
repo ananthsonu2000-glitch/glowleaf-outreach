@@ -45,6 +45,8 @@ export interface InterpretContext {
   freshText: string;
   campaign: string;
   deliverables: string;
+  /** The posting deadline in our offer (YYYY-MM-DD). */
+  postDeadline?: string;
   /** The single outstanding offer the creator was last sent (already disclosed to them). Never the private cap. */
   outstandingOfferInr: string | null;
   /** Every fee already put to this creator (all disclosed), in paise. Lets the reader recognise our offer quoted back. */

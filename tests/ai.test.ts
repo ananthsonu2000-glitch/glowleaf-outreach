@@ -313,6 +313,41 @@ describe('Needs time, and refusals get a reply', () => {
   });
 });
 
+describe('Repeating our own terms is not a change request', () => {
+  // Sonu's real reply, and what the model wrongly extracted from it on the live site.
+  const SONU = 'Thank you for your patience while I considered the offer.\n\nI would love to move forward with the Glow Serum Launch campaign for 1 Reel\n'
+    + 'and 2 Stories with the 2026-12-15 posting deadline. However, I would like\nto propose a fee of ₹12,000 for this deliverables scope.';
+  const misread = (kind: 'TIMELINE_CHANGE' | 'DELIVERABLE_CHANGE', evidence: string, fee = '₹12,000') => x({ intents: ['COUNTER_OR_ASK', 'CONDITION'],
+    requested_amount: { present: true, amount_text: fee, is_question: false, evidence: fee },
+    amounts_mentioned: [{ amount_text: fee, role: 'ASK' }],
+    material_conditions: [{ kind, evidence }] });
+
+  it('Sonu: "...with the 2026-12-15 posting deadline. However, ₹12,000" → offer ₹12,000, no escalation', async () => {
+    const h = await Harness.create({ interpreter: new Scripted(() => misread('TIMELINE_CHANGE', 'with the 2026-12-15 posting deadline.')) }); await h.upload();
+    await h.reply('INV-001', SONU);
+    expect((await h.inv('INV-001'))).toMatchObject({ state: 'NEGOTIATING', last_offer_paise: 1_200_000 });
+    expect((await h.sent({ subject: 'ESCALATION [INV-001]' }))).toHaveLength(0);
+    const v = (await h.db.get(`SELECT validated_json FROM interpretations ORDER BY id DESC LIMIT 1`)).validated_json;
+    expect(JSON.parse(v).notes.join()).toContain('only repeats our own terms');
+  });
+  it('the same for repeating our deliverables', async () => {
+    const h = await Harness.create({ interpreter: new Scripted(() => misread('DELIVERABLE_CHANGE', 'Glow Serum Launch campaign for 1 Reel\nand 2 Stories')) }); await h.upload();
+    await h.reply('INV-001', SONU);
+    expect((await h.inv('INV-001'))).toMatchObject({ state: 'NEGOTIATING', last_offer_paise: 1_200_000 });
+  });
+  it.each([
+    ['TIMELINE_CHANGE', 'Happy to, but could we push the posting deadline to 2026-12-20?', 'could we push the posting deadline to 2026-12-20?'],
+    ['TIMELINE_CHANGE', 'I can only post after 2026-12-15, is that ok?', 'I can only post after 2026-12-15, is that ok?'],
+    ['TIMELINE_CHANGE', 'Can I post on the 18th instead?', 'Can I post on the 18th instead?'],
+    ['DELIVERABLE_CHANGE', 'Could I do 1 Reel and 2 Stories but skip one Story?', 'Could I do 1 Reel and 2 Stories but skip one Story?'],
+    ['DELIVERABLE_CHANGE', 'Can I do only 1 Reel instead?', 'Can I do only 1 Reel instead?'],
+  ] as const)('a real %s still escalates: "%s"', async (kind, reply, evidence) => {
+    const h = await Harness.create({ interpreter: new Scripted(() => x({ intents: ['CONDITION'], material_conditions: [{ kind, evidence }] })) }); await h.upload();
+    await h.reply('INV-001', reply);
+    expect((await h.inv('INV-001')).state).toBe('ESCALATED');
+  });
+});
+
 describe('Resolving an escalation', () => {
   const RIYA = 'riya.kapoor@example.com';
   const ESC ='₹12k works if you also want ad rights';
