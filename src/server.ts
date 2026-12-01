@@ -93,7 +93,8 @@ export async function handle(app: App, req: http.IncomingMessage, res: http.Serv
         buffer = Buffer.from(b.fileBase64, 'base64'); filename = String(b.filename ?? 'roster.xlsx');
       }
       // Anyone may upload; outreach always goes out from the system mailbox.
-      const r = await app.engine.upload({ buffer, filename, uploaderEmail: app.cfg.operatorEmail, product: b.product, terms: b.terms });
+      // Rejected-roster notices go to the connected mailbox (the system owner), else OPERATOR_EMAIL.
+      const r = await app.engine.upload({ buffer, filename, uploaderEmail: app.oauth?.account ?? app.cfg.operatorEmail, product: b.product, terms: b.terms });
       await app.engine.tick();
       return send(200, r);
     }
