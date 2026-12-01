@@ -262,6 +262,25 @@ describe('7. Idempotency, matching and recovery', () => {
     expect(r).toMatchObject({ status: 'duplicate', skipped: [{ inviteId: 'INV-001', reason: 'still in negotiation in run 1' }] });
     expect((await h.sentTo(RIYA))).toHaveLength(1);
   });
+  it('deleting a campaign removes its uploads, threads and email records; later replies are ignored; opt-outs stay', async () => {
+    const h = await Harness.create(); await h.upload(syntheticFourSpec());
+    await h.reply('INV-001', 'Could you do 12k?');
+    await h.reply('INV-003', 'Please stop emailing me.');
+    const keep = await h.upload(); // a second campaign that must survive
+    const id = (await h.db.get(`SELECT id FROM campaigns WHERE name LIKE '%SYNTHETIC%'`)).id;
+    const r = await h.engine.deleteCampaign(id);
+    expect(r).toMatchObject({ ok: true, deleted: { invites: 4, uploads: 1 } });
+    for (const t of ['invites', 'outbound', 'uploads', 'events']) expect((await h.db.all(`SELECT 1 FROM ${t} WHERE campaign_id = ?`, id))).toHaveLength(0);
+    expect((await h.db.all(`SELECT 1 FROM campaigns WHERE id = ?`, id))).toHaveLength(0);
+    expect('campaignId' in keep && (await h.db.get(`SELECT id FROM campaigns WHERE id = ?`, keep.campaignId))).toBeTruthy();
+    expect((await h.engine.isSuppressed('meera.iyer@example.com'))).toBe(true);
+    // A creator replying to a deleted thread is not matched to anything and gets no email.
+    const before = (await h.sentTo('arjun.mehta@example.com')).length;
+    await h.mail.deliverInbound({ from: 'arjun.mehta@example.com', subject: 'Re: [INV-002] Glowleaf collaboration: Glow Serum Launch - SYNTHETIC DEMO', body: 'Yes, agreed' });
+    await h.tick();
+    expect((await h.sentTo('arjun.mehta@example.com'))).toHaveLength(before);
+    expect((await h.engine.deleteCampaign(id))).toMatchObject({ ok: false });
+  });
   it('duplicate inbound event is processed once', async () => {
     const h = await Harness.create(); await h.upload();
     const id = await h.reply('INV-001', 'Could you do 12k?');

@@ -394,6 +394,29 @@ export class Engine {
     return { ok: true };
   }
 
+  /**
+   * Permanently delete a campaign: its roster uploads, invitations, queued and sent email records, the replies
+   * matched to it and their readings, and its events. Emails already delivered stay in the recipients' inboxes;
+   * later replies to those threads match nothing and are ignored. Opt-outs are kept (they protect the creator).
+   */
+  async deleteCampaign(campaignId: number): Promise<{ ok: true; deleted: Record<string, number> } | { ok: false; error: string }> {
+    const camp = await this.db.get('SELECT id, name FROM campaigns WHERE id = ?', campaignId);
+    if (!camp) return { ok: false, error: 'campaign not found' };
+    const deleted: Record<string, number> = {};
+    await this.db.tx(async () => {
+      const pks = `SELECT pk FROM invites WHERE campaign_id = ?`;
+      deleted.interpretations = (await this.db.run(`DELETE FROM interpretations WHERE invite_pk IN (${pks})`, campaignId)).changes;
+      deleted.replies = (await this.db.run(`DELETE FROM inbound WHERE invite_pk IN (${pks})`, campaignId)).changes;
+      deleted.emails = (await this.db.run(`DELETE FROM outbound WHERE campaign_id = ?`, campaignId)).changes;
+      deleted.events = (await this.db.run(`DELETE FROM events WHERE campaign_id = ?`, campaignId)).changes;
+      deleted.invites = (await this.db.run(`DELETE FROM invites WHERE campaign_id = ?`, campaignId)).changes;
+      deleted.uploads = (await this.db.run(`DELETE FROM uploads WHERE campaign_id = ?`, campaignId)).changes;
+      await this.db.run(`DELETE FROM campaigns WHERE id = ?`, campaignId);
+      await this.db.event(this.clock.now(), 'campaign_deleted', { campaignId, name: camp.name, ...deleted });
+    });
+    return { ok: true, deleted };
+  }
+
   async isSuppressed(email: string) { return !!(await this.db.get('SELECT 1 FROM suppressions WHERE email = ?', normEmail(email))); }
 
   // ---------------------------------------------------------------- timers

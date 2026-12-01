@@ -98,6 +98,13 @@ export async function handle(app: App, req: http.IncomingMessage, res: http.Serv
       await app.engine.tick();
       return send(200, r);
     }
+    const del = p.match(/^\/api\/campaigns\/(\d+)\/delete$/);
+    if (del) {
+      // An explicit confirmation word is required, so a stray request can't wipe a campaign.
+      if (b.confirm !== 'DELETE') return send(400, { error: 'Deletion not confirmed' });
+      const r = await app.engine.deleteCampaign(Number(del[1]));
+      return r.ok ? send(200, r) : send(404, { error: r.error });
+    }
     const rep = p.match(/^\/api\/campaigns\/(\d+)\/report-email$/);
     if (rep) {
       const r = await app.engine.setReportEmail(Number(rep[1]), String(b.email ?? ''));

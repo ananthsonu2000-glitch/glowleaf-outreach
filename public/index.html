@@ -626,7 +626,8 @@ async function renderCampaign(id) {
   const v = await api('/api/campaigns/' + id);
   mount(`
     <div class="head"><div><p class="crumbs"><a href="#/campaigns">Campaigns</a></p><h1 id="cName"></h1><p class="lede" id="cSub"></p></div>
-      <a class="btn" href="#/mail" data-mailcamp="${id}">Emails for this campaign</a></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap"><a class="btn" href="#/mail" data-mailcamp="${id}">Emails for this campaign</a>
+      <button class="btn danger" data-act="delete-campaign" data-id="${id}">Delete campaign</button></div></div>
     <div id="cWin"></div>
     <div id="cReport"></div>
     <section aria-labelledby="invH"><div class="head" style="margin-bottom:16px"><h2 id="invH">Creators</h2><p class="muted small">In roster order. Open one to see the whole thread.</p></div><div id="cInv"></div></section>`);
@@ -820,6 +821,18 @@ document.addEventListener('click', async e => {
   if (b.dataset.act === 'disconnect') {
     if (!confirm(`Disconnect ${ui.state.gmail?.account}? Queued emails wait until an account is connected again.`)) return;
     try { await api('/api/gmail/disconnect', {}); ui.sigs = {}; await refresh(); } catch (err) { toast(`<b>Could not disconnect</b><br>${esc(err.message)}`); }
+    return;
+  }
+  if (b.dataset.act === 'delete-campaign') {
+    const c = ui.state.campaigns.find(x => x.id === +b.dataset.id);
+    if (!c) return;
+    const open = c.status !== 'COMPLETE' ? `\n\nIt is still running: open negotiations stop, and any reply a creator sends later is ignored.` : '';
+    if (!confirm(`Permanently delete "${c.name}"?\n\nThis removes its roster upload, ${c.invites} creator thread${c.invites === 1 ? '' : 's'} and all its email records from this console. It cannot be undone. Emails already delivered stay in the recipients' inboxes.${open}`)) return;
+    try {
+      await api(`/api/campaigns/${c.id}/delete`, { confirm: 'DELETE' });
+      toast(`<b>Deleted.</b> "${esc(c.name)}" and its uploads are gone.`);
+      ui.sigs = {}; location.hash = '#/campaigns'; await refresh(true);
+    } catch (err) { toast(`<b>Not deleted</b><br>${esc(err.message)}`); }
     return;
   }
   if (b.dataset.act === 'report-edit') { ui.editReport = +b.dataset.id; await refresh(); $('#repInput')?.focus(); return; }
