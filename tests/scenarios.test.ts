@@ -228,6 +228,39 @@ describe('7. Idempotency, matching and recovery', () => {
     expect('campaignId' in b && b.campaignId).toBe('campaignId' in a && a.campaignId);
     expect((await h.sentTo(RIYA))).toHaveLength(1);
   });
+  it('a changed roster after the campaign finished starts run 2 with its own window and summary', async () => {
+    const h = await Harness.create(); await h.upload();
+    await h.reply('INV-001', 'Thanks, but I am not interested.');
+    expect((await h.summary())).toHaveLength(1);
+    const more = syntheticFourSpec('Glow Serum Launch'); // same campaign name and manager, more creators
+    const r = await h.upload(more);
+    expect(r).toMatchObject({ status: 'created', run: 2, contacted: 4, skipped: [] }); // Riya declined, so she may be asked again
+    await h.reply('INV-002', 'Yes, agreed');
+    await h.advance(120);
+    const sums = await h.summary();
+    expect(sums).toHaveLength(2);
+    expect(sums[1].body).toContain('Campaign:            Glow Serum Launch (run 2)');
+  });
+  it('a changed roster while a run is active skips creators still in negotiation; confirmed creators are never re-offered', async () => {
+    const h = await Harness.create(); await h.upload(syntheticFourSpec('Glow Serum Launch'));
+    await h.reply('INV-001', 'Yes, agreed');                 // Riya confirmed in run 1
+    const spec = syntheticFourSpec('Glow Serum Launch');
+    spec.sheets[0].rows.push(['C005', 'Nisha Rao', 'nisha.rao@example.com', 'Skincare', 9000, 12000]);
+    spec.sheets[1].rows.push(['INV-005', 'C005', 'Glow Serum Launch', '2 Stories', '2026-12-18', 'manager@example.com']);
+    const r = await h.upload(spec);
+    expect(r).toMatchObject({ status: 'created', run: 2, contacted: 1 });
+    expect('skipped' in r && r.skipped!.map(s => `${s.inviteId}: ${s.reason}`)).toEqual([
+      'INV-001: already confirmed in run 1', 'INV-002: still in negotiation in run 1', 'INV-003: still in negotiation in run 1', 'INV-004: still in negotiation in run 1']);
+    expect((await h.sentTo('nisha.rao@example.com'))).toHaveLength(1);
+    expect((await h.sentTo(RIYA))).toHaveLength(2); // opening + confirmation from run 1 only
+  });
+  it('a roster where everyone is already handled sends nothing and says why', async () => {
+    const h = await Harness.create(); await h.upload();
+    const spec = officialSpec(); spec.sheets[1].rows[1][3] = '1 Reel'; // a different file, same single creator
+    const r = await h.upload(spec);
+    expect(r).toMatchObject({ status: 'duplicate', skipped: [{ inviteId: 'INV-001', reason: 'still in negotiation in run 1' }] });
+    expect((await h.sentTo(RIYA))).toHaveLength(1);
+  });
   it('duplicate inbound event is processed once', async () => {
     const h = await Harness.create(); await h.upload();
     const id = await h.reply('INV-001', 'Could you do 12k?');

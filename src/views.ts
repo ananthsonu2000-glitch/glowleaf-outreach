@@ -34,7 +34,7 @@ export async function stateView(app: App) {
     operatorEmail: cfg.operatorEmail,
     timing: cfg.timing,
     campaigns: campaigns.map(c => ({
-      id: c.id, name: c.name, manager: c.manager_email, reportEmail: c.report_email ?? c.manager_email, product: c.product, status: c.status, invites: c.invites, open: c.open,
+      id: c.id, name: c.run > 1 ? `${c.name} (run ${c.run})` : c.name, run: c.run, manager: c.manager_email, reportEmail: c.report_email ?? c.manager_email, product: c.product, status: c.status, invites: c.invites, open: c.open,
       confirmed: c.confirmed, spend: inr(c.spend),
       uploadAt: iso(c.upload_at), remindAt: iso(c.remind_at), cutoffAt: iso(c.cutoff_at), summaryDueAt: iso(c.summary_due_at),
       elapsedMin: Math.round((now - c.upload_at) / 60000), completedAt: iso(c.completed_at), terms: JSON.parse(c.terms_json),

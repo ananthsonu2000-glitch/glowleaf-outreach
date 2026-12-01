@@ -371,6 +371,8 @@ const api = async (path, body) => {
   if (!r.ok && r.status !== 403) throw new Error(j.error || r.statusText);
   return j;
 };
+// uploads.result is stored as VALID / INVALID / DUPLICATE
+const upKind = u => ({ VALID: 'created', INVALID: 'invalid', DUPLICATE: 'duplicate' }[u.result] ?? String(u.result).toLowerCase());
 function toast(html, ms = 5000) { const t = $('#toast'); t.innerHTML = html; t.classList.add('show'); clearTimeout(toast.h); toast.h = setTimeout(() => t.classList.remove('show'), ms); }
 
 const ui = { state: null, route: null, mailTab: 'outbox', mailCampaign: null, prev: {}, sigs: {} };
@@ -577,7 +579,7 @@ async function renderUpload(_, full) {
   if (full) wireUpload();
   region('upConn', s.mailReady ? '' : connHtml(s));
   $('#drop')?.classList.toggle('locked', !s.mailReady);
-  region('upHist', s.uploads.length ? `<div class="attn">${s.uploads.slice(0, 8).map(u => `<a href="${u.campaign_id ? '#/campaign/' + u.campaign_id : '#/upload'}"><span class="st st-${u.result === 'created' ? 'CONFIRMED' : u.result === 'duplicate' ? 'NO_RESPONSE' : 'DECLINED'}">${esc({ created: 'Accepted', duplicate: 'Already running', invalid: 'Rejected', rejected_untrusted: 'Refused' }[u.result] ?? u.result)}</span><span><b>${esc(u.filename || 'roster.xlsx')}</b><span class="why" style="display:block">${fmtT(u.received_at)}${u.errors?.length ? ' · ' + u.errors.length + ' problem' + (u.errors.length === 1 ? '' : 's') : ''}</span></span><span aria-hidden="true">${u.campaign_id ? 'Open' : ''}</span></a>`).join('')}</div>` : '<p class="empty">Nothing uploaded yet.</p>');
+  region('upHist', s.uploads.length ? `<div class="attn">${s.uploads.slice(0, 8).map(u => `<a href="${u.campaign_id ? '#/campaign/' + u.campaign_id : '#/upload'}"><span class="st st-${upKind(u) === 'created' ? 'CONFIRMED' : upKind(u) === 'duplicate' ? 'NO_RESPONSE' : 'DECLINED'}">${esc({ created: 'Accepted', duplicate: 'Not sent again', invalid: 'Rejected', rejected_untrusted: 'Refused' }[upKind(u)] ?? upKind(u))}</span><span><b>${esc(u.filename || 'roster.xlsx')}</b><span class="why" style="display:block">${fmtT(u.received_at)}${u.errors?.length ? ' · ' + u.errors.length + ' problem' + (u.errors.length === 1 ? '' : 's') : ''}</span></span><span aria-hidden="true">${u.campaign_id ? 'Open' : ''}</span></a>`).join('')}</div>` : '<p class="empty">Nothing uploaded yet.</p>');
 }
 function wireUpload() {
   const drop = $('#drop'), file = $('#file');
@@ -595,7 +597,13 @@ async function upload({ sample, file }) {
     if (sample) r = await api('/api/upload-sample', { name: sample, ...common });
     else { const b64 = await new Promise((res, rej) => { const fr = new FileReader(); fr.onload = () => res(String(fr.result).split(',')[1]); fr.onerror = rej; fr.readAsDataURL(file); }); r = await api('/api/upload', { fileBase64: b64, filename: file.name, ...common }); }
     if (r.status === 'invalid') toast(`<b>Roster rejected. Nothing was sent to creators.</b> The list below also went to you by email.<ol>${r.errors.map(e => `<li>${esc(e.sheet)}${e.row ? ' row ' + e.row : ''}${e.field ? ', ' + esc(e.field) : ''}: ${esc(e.reason)}</li>`).join('')}</ol>`, 14000);
-    else { toast(r.status === 'duplicate' ? '<b>Already running.</b> This is the existing campaign; nothing was sent again.' : '<b>Roster accepted.</b> Opening emails are going out and the two-hour window has started.'); location.hash = '#/campaign/' + r.campaignId; return; }
+    else {
+      const skip = r.skipped?.length ? `<br>Not contacted:<ol>${r.skipped.map(x => `<li>${esc(x.inviteId)} · ${esc(x.creator)}: ${esc(x.reason)}</li>`).join('')}</ol>` : '';
+      const msg = r.status === 'duplicate'
+        ? (r.skipped?.length ? `<b>Nobody new to contact.</b> Everyone in this roster is already being handled.${skip}` : '<b>Already uploaded.</b> This exact file was accepted before; nothing was sent again.')
+        : `<b>Roster accepted${r.run > 1 ? ` as run ${r.run}` : ''}.</b> ${r.contacted} opening email${r.contacted === 1 ? '' : 's'} going out; the two-hour window has started.${skip}`;
+      toast(msg, r.skipped?.length ? 12000 : undefined); location.hash = '#/campaign/' + r.campaignId; return;
+    }
     await refresh();
   } catch (err) { toast(`<b>Upload failed</b><br>${esc(err.message)}`); }
 }

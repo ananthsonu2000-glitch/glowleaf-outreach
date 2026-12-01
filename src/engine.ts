@@ -27,7 +27,10 @@ export interface EngineOptions {
 
 export type UploadResult =
   | { status: 'invalid'; uploadId: number; errors: ValidationError[] }
-  | { status: 'created' | 'duplicate'; uploadId: number; campaignId: number };
+  | { status: 'created' | 'duplicate'; uploadId: number; campaignId: number; run?: number; contacted?: number; skipped?: SkippedInvite[] };
+
+/** A roster row that was not contacted in this run, and why. */
+export interface SkippedInvite { inviteId: string; creator: string; email: string; reason: string }
 
 const addrOf = (s: string) => normEmail((s.match(/<([^>]+)>/)?.[1] ?? s));
 const msgIds = (...hdrs: (string | null | undefined)[]) => hdrs.flatMap(h => (h ?? '').match(/<[^>]+>/g) ?? []);
@@ -63,22 +66,44 @@ export class Engine {
       });
     }
     const r = parsed.roster;
-    const key = `${normKey(r.campaign)}|${r.managerEmail}`;
+    const base = `${normKey(r.campaign)}|${r.managerEmail}`;
     return this.db.tx(async () => {
-      const existing = await this.db.get('SELECT id FROM campaigns WHERE campaign_key = ?', key);
-      if (existing) {
-        const up = await this.db.run(`INSERT INTO uploads(received_at, uploader_email, filename, sha256, result, campaign_id) VALUES(?,?,?,?, 'DUPLICATE', ?)`, now, uploader, p.filename ?? null, sha, existing.id);
-        await this.db.event(now, 'upload_duplicate_returned_existing', { campaignId: existing.id }, existing.id);
-        return { status: 'duplicate' as const, uploadId: up.lastInsertRowid, campaignId: existing.id };
+      // Earlier runs of the same campaign (same name and manager).
+      const runs = await this.db.all(`SELECT * FROM campaigns WHERE COALESCE(base_key, campaign_key) = ? ORDER BY id`, base);
+      const duplicate = async (campaignId: number, skipped: SkippedInvite[] = []) => {
+        const up = await this.db.run(`INSERT INTO uploads(received_at, uploader_email, filename, sha256, result, campaign_id) VALUES(?,?,?,?, 'DUPLICATE', ?)`, now, uploader, p.filename ?? null, sha, campaignId);
+        await this.db.event(now, 'upload_duplicate_returned_existing', { campaignId, skipped: skipped.length }, campaignId);
+        return { status: 'duplicate' as const, uploadId: up.lastInsertRowid, campaignId, skipped };
+      };
+      // The very same file again: an accidental re-upload. Nothing is sent twice.
+      if (runs.length) {
+        const same = await this.db.get(`SELECT campaign_id FROM uploads WHERE sha256 = ? AND result = 'VALID' AND campaign_id IN (${runs.map(() => '?').join(',')}) ORDER BY id DESC LIMIT 1`, sha, ...runs.map(c => c.id));
+        if (same) return duplicate(same.campaign_id);
       }
+      // A changed roster starts a new run. Skip creators still being negotiated with in a running run, and
+      // creators who already confirmed in an earlier run, so nobody gets two parallel offers or a second booking.
+      const prior = runs.length ? await this.db.all(`SELECT i.creator_email, i.state, c.run FROM invites i JOIN campaigns c ON c.id = i.campaign_id
+        WHERE c.id IN (${runs.map(() => '?').join(',')})`, ...runs.map(c => c.id)) : [];
+      const skipped: SkippedInvite[] = [];
+      const toContact = r.invites.filter(inv => {
+        const busy = prior.find(x => x.creator_email === inv.creatorEmail && OPEN_STATES.includes(x.state));
+        const booked = prior.find(x => x.creator_email === inv.creatorEmail && x.state === 'CONFIRMED');
+        const reason = booked ? `already confirmed in run ${booked.run}` : busy ? `still in negotiation in run ${busy.run}` : null;
+        if (reason) skipped.push({ inviteId: inv.inviteId, creator: inv.creatorName, email: inv.creatorEmail, reason });
+        return !reason;
+      });
+      if (!toContact.length) return duplicate(runs.at(-1)!.id, skipped);
+
+      const run = runs.length + 1;
+      const key = run === 1 ? base : `${base}#${run}`;
       const t = this.opts.timing;
-      const c = await this.db.run(`INSERT INTO campaigns(campaign_key, name, manager_email, report_email, product, terms_json, upload_at, remind_at, cutoff_at, summary_due_at, status)
-        VALUES(?,?,?,?,?,?,?,?,?,?, 'ACTIVE')`, key, r.campaign, r.managerEmail, r.managerEmail, r.product, JSON.stringify(cleanTerms(p.terms)),
+      const c = await this.db.run(`INSERT INTO campaigns(campaign_key, base_key, run, name, manager_email, report_email, product, terms_json, upload_at, remind_at, cutoff_at, summary_due_at, status)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?, 'ACTIVE')`, key, base, run, r.campaign, r.managerEmail, r.managerEmail, r.product, JSON.stringify(cleanTerms(p.terms)),
         now, now + t.remindMin * MIN, now + t.cutoffMin * MIN, now + t.summaryMin * MIN);
       const campaignId = c.lastInsertRowid;
       const up = await this.db.run(`INSERT INTO uploads(received_at, uploader_email, filename, sha256, result, campaign_id) VALUES(?,?,?,?, 'VALID', ?)`, now, uploader, p.filename ?? null, sha, campaignId);
       const camp = await this.campaign(campaignId);
-      for (const inv of r.invites) {
+      for (const inv of toContact) {
         const ins = await this.db.run(`INSERT INTO invites(campaign_id, invite_id, row_order, creator_id, creator_name, creator_email, niche, standard_fee_paise, max_fee_paise,
           deliverables, post_deadline, state, last_offer_paise, last_offer_kind) VALUES(?,?,?,?,?,?,?,?,?,?,?, 'AWAITING_REPLY', ?, 'STANDARD')`,
           campaignId, inv.inviteId, inv.rowOrder, inv.creatorId, inv.creatorName, inv.creatorEmail, inv.niche, inv.standardFeePaise, inv.maxFeePaise,
@@ -93,8 +118,8 @@ export class Engine {
           subject: T.creatorSubject(row, camp), body: T.opening(row, camp), expectedVersion: row.version, deadline: camp.cutoff_at,
           offerPaise: row.standard_fee_paise, rule: 'opening offer at standard fee' });
       }
-      await this.db.event(now, 'campaign_created', { uploadId: up.lastInsertRowid, invites: r.invites.length }, campaignId);
-      return { status: 'created' as const, uploadId: up.lastInsertRowid, campaignId };
+      await this.db.event(now, 'campaign_created', { uploadId: up.lastInsertRowid, run, invites: toContact.length, skipped }, campaignId);
+      return { status: 'created' as const, uploadId: up.lastInsertRowid, campaignId, run, contacted: toContact.length, skipped };
     });
   }
 
@@ -391,7 +416,7 @@ export class Engine {
         const rows = await this.db.all(`SELECT invite_id, state, agreed_fee_paise, creator_name, creator_email, deliverables, post_deadline, standard_fee_paise, last_offer_paise, terminal_reason
           FROM invites WHERE campaign_id = ? ORDER BY row_order`, camp.id) as any[];
         await this.queue({ actionKey: `SUMMARY:${camp.id}`, campaignId: camp.id, kind: 'SUMMARY', audience: 'MANAGER', to: camp.report_email ?? camp.manager_email,
-          subject: T.SUMMARY_SUBJECT, body: T.summaryBody(rows, { name: camp.name, product: camp.product }), deadline: camp.summary_due_at + 6 * 60 * MIN, rule: 'all invitations terminal → one summary' });
+          subject: T.SUMMARY_SUBJECT, body: T.summaryBody(rows, { name: camp.run > 1 ? `${camp.name} (run ${camp.run})` : camp.name, product: camp.product }), deadline: camp.summary_due_at + 6 * 60 * MIN, rule: 'all invitations terminal → one summary' });
         await this.db.run(`UPDATE campaigns SET status='COMPLETE', summary_queued_at=?, completed_at=? WHERE id=?`, now, now, camp.id);
         await this.db.event(now, 'campaign_complete', { lines: rows.length }, camp.id);
       });
