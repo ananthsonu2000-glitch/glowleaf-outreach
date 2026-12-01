@@ -1,0 +1,471 @@
+// Durable campaign processing. All state lives in SQLite; a tick can be interrupted at any point and resumed.
+import crypto from 'node:crypto';
+import type { Db, Row } from './db.js';
+import type { Clock } from './clock.js';
+import { MIN } from './clock.js';
+import type { MailTransport } from './mail/types.js';
+import { SendRejectedError, UncertainSendError } from './mail/types.js';
+import type { Interpreter } from './interpret/schema.js';
+import { validateExtraction, OPT_OUT_RE, type Interpretation } from './interpret/validate.js';
+import { decide, type ApprovedTerms, type Decision } from './policy.js';
+import { parseRoster, normEmail, normKey, isEmail, type ValidationError } from './workbook.js';
+import { stripQuotedAndSignature, isAutomatic, extractInviteTags } from './text.js';
+import { formatInr } from './money.js';
+import * as T from './templates.js';
+
+export const OPEN_STATES = ['AWAITING_REPLY', 'NEGOTIATING'];
+export const TERMINAL = ['CONFIRMED', 'DECLINED', 'NO_RESPONSE', 'ESCALATED'];
+const CREATOR_GUARDED = ['OPENING', 'OFFER', 'CLARIFY', 'REMINDER'];
+
+export interface EngineOptions {
+  systemFrom: string;
+  mailDomain: string;
+  timing: { remindMin: number; cutoffMin: number; summaryMin: number };
+  maxInterpretAttempts?: number;
+  maxSendAttempts?: number;
+}
+
+export type UploadResult =
+  | { status: 'invalid'; uploadId: number; errors: ValidationError[] }
+  | { status: 'created' | 'duplicate'; uploadId: number; campaignId: number };
+
+const addrOf = (s: string) => normEmail((s.match(/<([^>]+)>/)?.[1] ?? s));
+const msgIds = (...hdrs: (string | null | undefined)[]) => hdrs.flatMap(h => (h ?? '').match(/<[^>]+>/g) ?? []);
+
+export class Engine {
+  health: { lastIngestError: string | null; lastSendError: string | null; lastTickAt: number | null } = { lastIngestError: null, lastSendError: null, lastTickAt: null };
+  private running: Promise<void> | null = null;
+
+  constructor(readonly db: Db, readonly clock: Clock, readonly transport: MailTransport, readonly interpreter: Interpreter, readonly opts: EngineOptions) {}
+
+  // ---------------------------------------------------------------- upload
+  /**
+   * Anyone using the console may upload. Every email goes out from the system mailbox; creators are emailed at the
+   * Creators tab addresses; the manager_email in the Invitations tab gets the summary and escalations.
+   * @param uploaderEmail the system mailbox owner: told about rejected rosters (the console shows the errors too).
+   */
+  async upload(p: { buffer: Buffer; filename?: string | null; uploaderEmail: string; product?: string | null; terms?: ApprovedTerms }): Promise<UploadResult> {
+    const now = this.clock.now();
+    const uploader = normEmail(p.uploaderEmail ?? '');
+    const sha = crypto.createHash('sha256').update(p.buffer).digest('hex');
+    const parsed = await parseRoster(p.buffer, { product: p.product });
+    const errors: ValidationError[] = parsed.ok ? [] : parsed.errors;
+    if (errors.length || !parsed.ok) {
+      const campaignHint = parsed.ok ? parsed.roster.campaign : parsed.campaignHint;
+      return this.db.tx(() => {
+        const up = this.db.run(`INSERT INTO uploads(received_at, uploader_email, filename, sha256, result, errors_json) VALUES(?,?,?,?, 'INVALID', ?)`,
+          now, uploader, p.filename ?? null, sha, JSON.stringify(errors));
+        this.queue({ actionKey: `DIAGNOSTIC:${up.lastInsertRowid}`, kind: 'DIAGNOSTIC', audience: 'MANAGER', to: uploader,
+          subject: T.diagnosticSubject(campaignHint, p.filename ?? null), body: T.diagnosticBody(errors, p.filename ?? null), deadline: now + 24 * 60 * MIN, rule: 'invalid roster â†’ one diagnostic, zero creator emails' });
+        this.db.event(now, 'upload_invalid', { uploadId: up.lastInsertRowid, errorCount: errors.length });
+        return { status: 'invalid' as const, uploadId: up.lastInsertRowid, errors };
+      });
+    }
+    const r = parsed.roster;
+    const key = `${normKey(r.campaign)}|${r.managerEmail}`;
+    return this.db.tx(() => {
+      const existing = this.db.get('SELECT id FROM campaigns WHERE campaign_key = ?', key);
+      if (existing) {
+        const up = this.db.run(`INSERT INTO uploads(received_at, uploader_email, filename, sha256, result, campaign_id) VALUES(?,?,?,?, 'DUPLICATE', ?)`, now, uploader, p.filename ?? null, sha, existing.id);
+        this.db.event(now, 'upload_duplicate_returned_existing', { campaignId: existing.id }, existing.id);
+        return { status: 'duplicate' as const, uploadId: up.lastInsertRowid, campaignId: existing.id };
+      }
+      const t = this.opts.timing;
+      const c = this.db.run(`INSERT INTO campaigns(campaign_key, name, manager_email, report_email, product, terms_json, upload_at, remind_at, cutoff_at, summary_due_at, status)
+        VALUES(?,?,?,?,?,?,?,?,?,?, 'ACTIVE')`, key, r.campaign, r.managerEmail, r.managerEmail, r.product, JSON.stringify(cleanTerms(p.terms)),
+        now, now + t.remindMin * MIN, now + t.cutoffMin * MIN, now + t.summaryMin * MIN);
+      const campaignId = c.lastInsertRowid;
+      const up = this.db.run(`INSERT INTO uploads(received_at, uploader_email, filename, sha256, result, campaign_id) VALUES(?,?,?,?, 'VALID', ?)`, now, uploader, p.filename ?? null, sha, campaignId);
+      const camp = this.campaign(campaignId);
+      for (const inv of r.invites) {
+        const ins = this.db.run(`INSERT INTO invites(campaign_id, invite_id, row_order, creator_id, creator_name, creator_email, niche, standard_fee_paise, max_fee_paise,
+          deliverables, post_deadline, state, last_offer_paise, last_offer_kind) VALUES(?,?,?,?,?,?,?,?,?,?,?, 'AWAITING_REPLY', ?, 'STANDARD')`,
+          campaignId, inv.inviteId, inv.rowOrder, inv.creatorId, inv.creatorName, inv.creatorEmail, inv.niche, inv.standardFeePaise, inv.maxFeePaise,
+          inv.deliverables, inv.postDeadline, inv.standardFeePaise);
+        const row = this.invite(ins.lastInsertRowid);
+        if (this.isSuppressed(inv.creatorEmail)) {
+          this.transition(row, { state: 'DECLINED', terminal_reason: 'opt_out_suppressed_before_upload' });
+          this.db.event(now, 'invite_closed_suppressed', { email: inv.creatorEmail }, campaignId, row.pk);
+          continue;
+        }
+        this.queue({ actionKey: `OPENING:${row.pk}`, campaignId, invitePk: row.pk, kind: 'OPENING', audience: 'CREATOR', to: row.creator_email,
+          subject: T.creatorSubject(row, camp), body: T.opening(row, camp), expectedVersion: row.version, deadline: camp.cutoff_at,
+          offerPaise: row.standard_fee_paise, rule: 'opening offer at standard fee' });
+      }
+      this.db.event(now, 'campaign_created', { uploadId: up.lastInsertRowid, invites: r.invites.length }, campaignId);
+      return { status: 'created' as const, uploadId: up.lastInsertRowid, campaignId };
+    });
+  }
+
+  // ---------------------------------------------------------------- worker tick
+  /** One pass: ingest â†’ interpret/apply (eligible replies first) â†’ timers â†’ summaries â†’ dispatch. Serialized. */
+  async tick(): Promise<void> {
+    if (this.running) return this.running;
+    this.running = (async () => {
+      try {
+        const mailUp = this.transport.ready?.() ?? true;
+        if (mailUp) await this.ingest();
+        await this.processInbound();
+        this.timers();
+        this.summaries();
+        if (mailUp) await this.dispatch(); // queued mail waits (with its deadlines) until the mailbox is connected
+        this.health.lastTickAt = this.clock.now();
+      } finally { this.running = null; }
+    })();
+    return this.running;
+  }
+
+  async ingest() {
+    let mails;
+    try { mails = await this.transport.fetchInbound(); this.health.lastIngestError = null; }
+    catch (e) { this.health.lastIngestError = `${new Date(this.clock.now()).toISOString()} ${(e as Error).message}`; this.db.event(this.clock.now(), 'ingest_failed', { error: (e as Error).message }); return; }
+    const now = this.clock.now();
+    const stored: string[] = [];
+    for (const m of mails) {
+      const r = this.db.run(`INSERT OR IGNORE INTO inbound(provider_id, from_addr, to_addr, subject, in_reply_to, references_hdr, headers_json, body, received_at, ingested_at, status, seq)
+        VALUES(?,?,?,?,?,?,?,?,?,?, 'PENDING', ?)`, m.providerId, m.from, m.to, m.subject, m.inReplyTo ?? null, m.references ?? null, JSON.stringify(m.headers ?? {}), m.text, m.receivedAt, now, this.db.seq());
+      if (r.changes === 0) this.db.event(now, 'inbound_duplicate_ignored', { providerId: m.providerId });
+      stored.push(m.providerId);
+    }
+    if (stored.length && this.transport.ack) await this.transport.ack(stored).catch(e => this.db.event(now, 'ack_failed', { error: String(e) }));
+  }
+
+  async processInbound() {
+    const rows = this.db.all(`SELECT * FROM inbound WHERE status = 'PENDING' ORDER BY received_at, id`);
+    for (const r of rows) await this.handleInbound(r);
+  }
+
+  private ignore(inb: Row, note: string, invitePk: number | null = null, campaignId: number | null = null, method: string | null = null) {
+    this.db.run(`UPDATE inbound SET status='IGNORED', note=?, invite_pk=?, match_method=? WHERE id=?`, note, invitePk, method, inb.id);
+    this.db.event(this.clock.now(), 'inbound_ignored', { inboundId: inb.id, from: inb.from_addr, subject: inb.subject, note }, campaignId, invitePk);
+  }
+
+  private matchInvite(inb: Row): { invite: Row | null; method: string; note: string; knownSender: boolean } {
+    const from = addrOf(inb.from_addr);
+    const refs = msgIds(inb.in_reply_to, inb.references_hdr);
+    const knownSender = !!this.db.get('SELECT 1 FROM invites WHERE creator_email = ? LIMIT 1', from);
+    if (refs.length) {
+      const ph = refs.map(() => '?').join(',');
+      const pks = this.db.all(`SELECT DISTINCT invite_pk FROM outbound WHERE audience='CREATOR' AND invite_pk IS NOT NULL AND message_id IN (${ph})`, ...refs).map(r => r.invite_pk);
+      if (pks.length === 1) {
+        const inv = this.invite(pks[0]);
+        if (inv.creator_email === from) return { invite: inv, method: 'thread+sender', note: '', knownSender };
+        return { invite: null, method: '', note: `sender mismatch: thread belongs to ${inv.invite_id} (${inv.creator_email}) but mail is from ${from}`, knownSender };
+      }
+      if (pks.length > 1) return { invite: null, method: '', note: 'thread references more than one invitation (ambiguous)', knownSender };
+    }
+    const tags = extractInviteTags(inb.subject ?? '').map(normKey);
+    if (tags.length) {
+      const ph = tags.map(() => '?').join(',');
+      const cands = this.db.all(`SELECT pk FROM invites WHERE upper(invite_id) IN (${ph})`, ...tags).map(r => this.invite(r.pk));
+      const bySender = cands.filter(c => c.creator_email === from);
+      if (bySender.length === 1) return { invite: bySender[0], method: 'tag+sender', note: '', knownSender };
+      if (bySender.length > 1) return { invite: null, method: '', note: `ambiguous: tag [${tags.join(',')}] from ${from} matches ${bySender.length} invitations in different campaigns`, knownSender };
+      if (cands.length) return { invite: null, method: '', note: `sender mismatch: tag [${tags.join(',')}] does not belong to ${from}`, knownSender };
+    }
+    return { invite: null, method: '', note: knownSender ? 'known creator but no unambiguous thread or tag' : 'unrelated sender', knownSender };
+  }
+
+  private async handleInbound(inb: Row) {
+    const now = this.clock.now();
+    const auto = isAutomatic(JSON.parse(inb.headers_json || '{}'), inb.subject ?? '', addrOf(inb.from_addr));
+    const fresh = stripQuotedAndSignature(inb.body ?? '');
+    this.db.run('UPDATE inbound SET fresh_text = ? WHERE id = ?', fresh, inb.id);
+    if (auto) return this.ignore(inb, `automatic message (${auto})`);
+
+    const m = this.matchInvite(inb);
+    if (!m.invite) {
+      // A genuine opt-out from an identifiable creator is honored even without an invite match.
+      if (m.knownSender && OPT_OUT_RE.test(fresh)) {
+        this.db.tx(() => {
+          this.suppress(addrOf(inb.from_addr), inb.id, fresh.slice(0, 300));
+          this.db.run(`UPDATE inbound SET status='PROCESSED', note=? WHERE id=?`, `opt-out honored (${m.note})`, inb.id);
+        });
+        return;
+      }
+      this.db.event(now, 'inbound_match_failed', { inboundId: inb.id, note: m.note });
+      return this.ignore(inb, m.note);
+    }
+    const inv = m.invite;
+    const camp = this.campaign(inv.campaign_id);
+    const late = !OPEN_STATES.includes(inv.state) || inb.received_at > camp.cutoff_at;
+    if (late) {
+      if (OPT_OUT_RE.test(fresh)) {
+        this.db.tx(() => {
+          this.suppress(inv.creator_email, inb.id, fresh.slice(0, 300));
+          this.db.run(`UPDATE inbound SET status='PROCESSED', invite_pk=?, match_method=?, note='late opt-out honored; closed result preserved' WHERE id=?`, inv.pk, m.method, inb.id);
+        });
+        return;
+      }
+      return this.ignore(inb, `late reply: invitation already ${inv.state}${inb.received_at > camp.cutoff_at ? ' / after cutoff' : ''}; not reopened`, inv.pk, inv.campaign_id, m.method);
+    }
+
+    // Mark the human reply immediately (suppresses any pending silence reminder).
+    this.db.tx(() => {
+      this.db.run('UPDATE invites SET human_replied = 1 WHERE pk = ?', inv.pk);
+      this.db.run(`UPDATE outbound SET status='CANCELLED', status_detail='obsolete: creator replied' WHERE invite_pk = ? AND kind = 'REMINDER' AND status = 'QUEUED'`, inv.pk);
+    });
+    const versionAtRead = inv.version;
+
+    // Interpret (bounded retries on transport + validation). A failure is never consent or refusal.
+    const max = this.opts.maxInterpretAttempts ?? 3;
+    let interp: Interpretation | null = null, raw: unknown = null, err: string | null = null, attempts = 0;
+    let adapter = this.interpreter.name;
+    const avoid: string[] = []; // models whose output failed the schema check: the retry goes to the next-best model
+    // Fees already put to this creator in emails; a reply that repeats one is quoting us.
+    const offered = [...new Set([inv.standard_fee_paise, inv.last_offer_paise, ...this.db.all(`SELECT offer_paise FROM outbound WHERE invite_pk = ? AND audience = 'CREATOR' AND offer_paise IS NOT NULL`, inv.pk).map(r => r.offer_paise)]
+      .filter((p): p is number => typeof p === 'number'))];
+    for (let i = 0; i < max && !interp; i++) {
+      try {
+        const res = await this.interpreter.interpret({ freshText: fresh, campaign: camp.name, deliverables: inv.deliverables, outstandingOfferInr: inv.last_offer_paise !== null ? formatInr(inv.last_offer_paise) : null, offeredPaise: offered }, { avoid });
+        attempts += res.attempts; raw = res.raw;
+        if (res.model) adapter = `${this.interpreter.name}:${res.model}`;
+        const v = validateExtraction(res.raw, fresh, offered);
+        if (v.ok) interp = v.value; else { err = v.error; if (res.model) avoid.push(res.model); }
+      } catch (e) { attempts++; err = (e as Error).message; break; } // adapter already went through every model
+    }
+
+    this.db.tx(() => {
+      const cur = this.invite(inv.pk);
+      if (!OPEN_STATES.includes(cur.state) || cur.version !== versionAtRead) {
+        this.ignore(inb, `invite changed while interpreting (now ${cur.state} v${cur.version}); not applied`, inv.pk, inv.campaign_id, m.method);
+        return;
+      }
+      let decision: Decision;
+      if (!interp) {
+        decision = { kind: 'ESCALATE', rule: 'technical: interpretation failed â†’ ESCALATED to manager', reason: 'technical:interpretation_failed', conditions: [] };
+      } else {
+        decision = decide({ standardFeePaise: cur.standard_fee_paise, maxFeePaise: cur.max_fee_paise, lastOfferPaise: cur.last_offer_paise, capCounterUsed: !!cur.cap_counter_used, unclearCount: cur.unclear_count },
+          interp, JSON.parse(camp.terms_json));
+      }
+      this.db.run(`INSERT INTO interpretations(inbound_id, invite_pk, adapter, attempts, raw_json, validated_json, error, rule, decision_json, created_at) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+        inb.id, cur.pk, adapter, attempts, raw === null ? null : JSON.stringify(raw), interp ? JSON.stringify(interp) : null, interp ? null : err, decision.rule, JSON.stringify(decision), now);
+      this.db.run(`UPDATE inbound SET status='PROCESSED', invite_pk=?, match_method=? WHERE id=?`, cur.pk, m.method, inb.id);
+      this.apply(cur, camp, inb, fresh, decision, err);
+    });
+  }
+
+  private apply(inv: Row, camp: Row, inb: Row, fresh: string, d: Decision, techError: string | null) {
+    const now = this.clock.now();
+    const threadHdrs = () => {
+      const opening = this.db.get(`SELECT message_id FROM outbound WHERE action_key = ?`, `OPENING:${inv.pk}`)?.message_id ?? null;
+      const inMsg = this.db.get(`SELECT provider_id FROM inbound WHERE id = ?`, inb.id)?.provider_id;
+      const inId = inMsg && inMsg.startsWith('<') ? inMsg : null;
+      return { inReplyTo: inId ?? opening, references: [opening, inId].filter(Boolean).join(' ') || null };
+    };
+    const creatorMail = (kind: string, body: string, version: number, offerPaise: number | null, rule: string) =>
+      this.queue({ actionKey: `${kind}:${inv.pk}:v${version}`, campaignId: camp.id, invitePk: inv.pk, kind, audience: 'CREATOR', to: inv.creator_email,
+        subject: T.creatorSubject(inv, camp), body, expectedVersion: version, deadline: camp.cutoff_at, offerPaise, rule, ...threadHdrs() });
+
+    this.db.event(now, 'decision', { rule: d.rule, kind: d.kind, inboundId: inb.id }, camp.id, inv.pk);
+    switch (d.kind) {
+      case 'OPT_OUT':
+        this.suppress(inv.creator_email, inb.id, d.evidence);
+        return;
+      case 'CONFIRM': {
+        const v = this.transition(inv, { state: 'CONFIRMED', agreed_fee_paise: d.feePaise, consent_evidence: d.evidence, consent_message_id: inb.provider_id, terminal_reason: 'creator_assent' });
+        creatorMail('CONFIRMATION', T.confirmation(inv, camp, d.feePaise), v, d.feePaise, d.rule);
+        return;
+      }
+      case 'DECLINE': {
+        const v = this.transition(inv, { state: 'DECLINED', terminal_reason: d.reason, unclear_count: d.reason === 'unclear_after_clarification' ? inv.unclear_count + 1 : inv.unclear_count });
+        if (d.politeRefusal) creatorMail('POLITE_REFUSAL', T.politeRefusal(inv, camp, inv.max_fee_paise), v, null, d.rule);
+        return;
+      }
+      case 'ESCALATE': {
+        this.transition(inv, { state: 'ESCALATED', terminal_reason: d.reason });
+        const tech = d.reason.startsWith('technical');
+        const decision = tech
+          ? 'The system could not interpret this reply (technical failure). Please read it and respond to the creator yourself. This is NOT a creator refusal or acceptance.'
+          : `The creator raised terms the brief does not cover: ${d.conditions.map(c => c.kind).join(', ')}. Decide whether Glowleaf accepts, and on what terms.`;
+        const detail = tech ? [`Technical error: ${techError ?? 'unknown'}`] : d.conditions.map(c => `${c.kind}: "${c.evidence}"`);
+        this.queue({ actionKey: `ESCALATION:${inv.pk}`, campaignId: camp.id, invitePk: inv.pk, kind: 'ESCALATION', audience: 'MANAGER', to: camp.report_email ?? camp.manager_email,
+          subject: T.ESCALATION_SUBJECT(inv.invite_id), body: T.escalation({ inviteId: inv.invite_id, campaign: camp.name, creatorName: inv.creator_name, creatorEmail: inv.creator_email,
+            creatorWords: fresh, lastOfferPaise: inv.last_offer_paise, decision, detail }), deadline: camp.summary_due_at + 6 * 60 * MIN, rule: d.rule });
+        return;
+      }
+      case 'OFFER': {
+        const v = this.transition(inv, { state: 'NEGOTIATING', last_offer_paise: d.offerPaise, last_offer_kind: d.offerKind, cap_counter_used: inv.cap_counter_used || d.offerKind === 'CAP' ? 1 : 0 });
+        creatorMail(d.offerKind === 'CAP' ? 'CAP_COUNTER' : 'OFFER', T.offer(inv, camp, d.offerPaise, d.offerKind, d.termsWording), v, d.offerPaise, d.rule);
+        return;
+      }
+      case 'CLARIFY': {
+        const v = this.transition(inv, { unclear_count: inv.unclear_count + 1, clarification_sent: 1 });
+        creatorMail('CLARIFY', T.clarify(inv, camp, inv.last_offer_paise ?? inv.standard_fee_paise, d.about), v, inv.last_offer_paise, d.rule);
+        return;
+      }
+    }
+  }
+
+  /** Versioned state transition. Returns the new version. */
+  private transition(inv: Row, patch: Record<string, any>): number {
+    const now = this.clock.now();
+    const terminal = patch.state && TERMINAL.includes(patch.state);
+    const sets = Object.keys(patch).map(k => `${k} = ?`);
+    const r = this.db.run(`UPDATE invites SET ${[...sets, 'version = version + 1', ...(terminal ? ['closed_at = ?'] : [])].join(', ')} WHERE pk = ? AND version = ?`,
+      ...Object.values(patch), ...(terminal ? [now] : []), inv.pk, inv.version);
+    if (r.changes !== 1) throw new Error(`Concurrent modification of invite ${inv.pk}`);
+    if (patch.state && patch.state !== inv.state) this.db.event(now, 'state', { from: inv.state, to: patch.state, reason: patch.terminal_reason ?? null }, inv.campaign_id, inv.pk);
+    inv.version += 1; Object.assign(inv, patch);
+    return inv.version;
+  }
+
+  /** Global suppression by normalized address: cancel queued contact everywhere, close active invites. Prior results preserved. */
+  suppress(email: string, inboundId: number | null, evidence: string) {
+    const now = this.clock.now();
+    email = normEmail(email);
+    this.db.run(`INSERT OR IGNORE INTO suppressions(email, created_at, source_inbound_id, evidence) VALUES(?,?,?,?)`, email, now, inboundId, evidence);
+    const c = this.db.run(`UPDATE outbound SET status='CANCELLED', status_detail='recipient opted out' WHERE audience='CREATOR' AND to_addr = ? AND status = 'QUEUED'`, email);
+    for (const inv of this.db.all(`SELECT * FROM invites WHERE creator_email = ? AND state IN ('AWAITING_REPLY','NEGOTIATING')`, email)) {
+      this.transition(inv, { state: 'DECLINED', terminal_reason: 'opt_out' });
+    }
+    this.db.event(now, 'suppressed', { email, cancelledQueued: c.changes, evidence });
+  }
+
+  /** Change where a campaign's report goes. Only before the summary is queued; already-queued escalations follow too. */
+  setReportEmail(campaignId: number, email: string): { ok: true } | { ok: false; error: string } {
+    const addr = normEmail(email ?? '');
+    if (!isEmail(addr)) return { ok: false, error: `"${email}" is not a valid email address` };
+    const camp = this.db.get('SELECT * FROM campaigns WHERE id = ?', campaignId);
+    if (!camp) return { ok: false, error: 'campaign not found' };
+    if (camp.status !== 'ACTIVE') return { ok: false, error: 'The summary has already been sent for this campaign' };
+    this.db.tx(() => {
+      this.db.run('UPDATE campaigns SET report_email = ? WHERE id = ?', addr, campaignId);
+      this.db.run(`UPDATE outbound SET to_addr = ? WHERE campaign_id = ? AND audience = 'MANAGER' AND kind = 'ESCALATION' AND status = 'QUEUED'`, addr, campaignId);
+      this.db.event(this.clock.now(), 'report_email_changed', { from: camp.report_email ?? camp.manager_email, to: addr }, campaignId);
+    });
+    return { ok: true };
+  }
+
+  isSuppressed(email: string) { return !!this.db.get('SELECT 1 FROM suppressions WHERE email = ?', normEmail(email)); }
+
+  // ---------------------------------------------------------------- timers
+  timers() {
+    const now = this.clock.now();
+    for (const camp of this.db.all(`SELECT * FROM campaigns WHERE status = 'ACTIVE'`)) {
+      this.db.tx(() => {
+        if (now >= camp.remind_at && now < camp.cutoff_at) {
+          for (const inv of this.db.all(`SELECT * FROM invites WHERE campaign_id = ? AND state = 'AWAITING_REPLY' AND human_replied = 0 AND reminder_queued = 0`, camp.id)) {
+            if (this.isSuppressed(inv.creator_email)) continue;
+            this.db.run('UPDATE invites SET reminder_queued = 1 WHERE pk = ?', inv.pk);
+            const opening = this.db.get(`SELECT message_id FROM outbound WHERE action_key = ?`, `OPENING:${inv.pk}`)?.message_id ?? null;
+            this.queue({ actionKey: `REMINDER:${inv.pk}`, campaignId: camp.id, invitePk: inv.pk, kind: 'REMINDER', audience: 'CREATOR', to: inv.creator_email,
+              subject: T.creatorSubject(inv, camp), body: T.reminder(inv, camp, inv.last_offer_paise ?? inv.standard_fee_paise), expectedVersion: inv.version,
+              deadline: camp.cutoff_at, inReplyTo: opening, references: opening, offerPaise: inv.last_offer_paise, rule: 'silence at T+60 â†’ one reminder' });
+          }
+        }
+        if (now >= camp.cutoff_at) {
+          for (const inv of this.db.all(`SELECT * FROM invites WHERE campaign_id = ? AND state IN ('AWAITING_REPLY','NEGOTIATING')`, camp.id)) {
+            if (inv.human_replied) this.transition(inv, { state: 'DECLINED', terminal_reason: 'offer_expired_without_assent' });
+            else this.transition(inv, { state: 'NO_RESPONSE', terminal_reason: 'no_human_reply' });
+          }
+        }
+      });
+    }
+  }
+
+  summaries() {
+    const now = this.clock.now();
+    for (const camp of this.db.all(`SELECT * FROM campaigns WHERE status = 'ACTIVE'`)) {
+      this.db.tx(() => {
+        const open = this.db.get(`SELECT COUNT(*) n FROM invites WHERE campaign_id = ? AND state NOT IN ('CONFIRMED','DECLINED','NO_RESPONSE','ESCALATED')`, camp.id)!.n;
+        if (open > 0) return;
+        const rows = this.db.all(`SELECT invite_id, state, agreed_fee_paise, creator_name, creator_email, deliverables, post_deadline, standard_fee_paise, last_offer_paise, terminal_reason
+          FROM invites WHERE campaign_id = ? ORDER BY row_order`, camp.id) as any[];
+        this.queue({ actionKey: `SUMMARY:${camp.id}`, campaignId: camp.id, kind: 'SUMMARY', audience: 'MANAGER', to: camp.report_email ?? camp.manager_email,
+          subject: T.SUMMARY_SUBJECT, body: T.summaryBody(rows, { name: camp.name, product: camp.product }), deadline: camp.summary_due_at + 6 * 60 * MIN, rule: 'all invitations terminal â†’ one summary' });
+        this.db.run(`UPDATE campaigns SET status='COMPLETE', summary_queued_at=?, completed_at=? WHERE id=?`, now, now, camp.id);
+        this.db.event(now, 'campaign_complete', { lines: rows.length }, camp.id);
+      });
+    }
+  }
+
+  // ---------------------------------------------------------------- outbound
+  queue(o: { actionKey: string; campaignId?: number | null; invitePk?: number | null; kind: string; audience: 'CREATOR' | 'MANAGER'; to: string; subject: string; body: string;
+    inReplyTo?: string | null; references?: string | null; expectedVersion?: number | null; deadline?: number | null; offerPaise?: number | null; rule?: string }) {
+    const now = this.clock.now();
+    const mid = `<gl-${crypto.createHash('sha1').update(o.actionKey).digest('hex').slice(0, 24)}@${this.opts.mailDomain}>`;
+    const r = this.db.run(`INSERT OR IGNORE INTO outbound(action_key, campaign_id, invite_pk, kind, audience, to_addr, subject, body, message_id, in_reply_to, references_hdr,
+      expected_version, status, next_attempt_at, deadline_at, offer_paise, rule, created_at, seq) VALUES(?,?,?,?,?,?,?,?,?,?,?,?, 'QUEUED', ?,?,?,?,?,?)`,
+      o.actionKey, o.campaignId ?? null, o.invitePk ?? null, o.kind, o.audience, normEmail(o.to), o.subject, o.body, mid, o.inReplyTo ?? null, o.references ?? null,
+      o.expectedVersion ?? null, now, o.deadline ?? null, o.offerPaise ?? null, o.rule ?? null, now, this.db.seq());
+    if (r.changes === 0) this.db.event(now, 'duplicate_action_suppressed', { actionKey: o.actionKey }, o.campaignId, o.invitePk);
+    return r.changes === 1;
+  }
+
+  /** Re-check everything right before handing a message to the provider. */
+  private guard(o: Row): string | null {
+    if (o.audience === 'CREATOR' && this.isSuppressed(o.to_addr)) return 'recipient opted out';
+    if (!o.invite_pk) return null;
+    const inv = this.invite(o.invite_pk);
+    if (CREATOR_GUARDED.includes(o.kind) || o.kind === 'CAP_COUNTER') {
+      if (!OPEN_STATES.includes(inv.state)) return `obsolete: invite is ${inv.state}`;
+      if (inv.version !== o.expected_version) return `obsolete: invite moved to v${inv.version}`;
+      if (o.kind === 'REMINDER' && inv.human_replied) return 'obsolete: creator already replied';
+    }
+    if (o.kind === 'CONFIRMATION' && inv.state !== 'CONFIRMED') return `invite is ${inv.state}, not CONFIRMED`;
+    if (o.kind === 'POLITE_REFUSAL' && !(inv.state === 'DECLINED' && inv.terminal_reason === 'above_cap_after_counter')) return 'refusal no longer matches invite state';
+    if (o.kind === 'ESCALATION' && inv.state !== 'ESCALATED') return 'invite not escalated';
+    return null;
+  }
+
+  async dispatch() {
+    const now = this.clock.now();
+    // Crash recovery: anything left SENDING was interrupted mid-send â†’ its outcome is uncertain.
+    this.db.run(`UPDATE outbound SET status='UNCERTAIN', status_detail='worker restarted during send' WHERE status='SENDING'`);
+    for (const o of this.db.all(`SELECT * FROM outbound WHERE status='UNCERTAIN' ORDER BY id`)) {
+      const r = await this.transport.reconcile(o.message_id).catch(() => 'unknown' as const);
+      if (r === 'sent') this.db.run(`UPDATE outbound SET status='SENT', sent_at=?, provider_receipt=COALESCE(provider_receipt,'reconciled: found at provider'), status_detail='reconciled' WHERE id=?`, now, o.id);
+      else if (r === 'not_found') this.db.run(`UPDATE outbound SET status='QUEUED', status_detail='reconciled: provider has no copy; safe to retry' WHERE id=?`, o.id);
+      else if (o.deadline_at && now > o.deadline_at) this.db.run(`UPDATE outbound SET status='FAILED', status_detail='delivery uncertain; not retried to avoid duplicates' WHERE id=?`, o.id);
+    }
+    const queued = this.db.all(`SELECT * FROM outbound WHERE status='QUEUED' AND next_attempt_at <= ? ORDER BY id`, now);
+    for (const q of queued) {
+      const go = this.db.tx(() => {
+        const o = this.db.get('SELECT * FROM outbound WHERE id = ?', q.id)!;
+        if (o.status !== 'QUEUED') return null;
+        const why = this.guard(o);
+        if (why) { this.db.run(`UPDATE outbound SET status='CANCELLED', status_detail=? WHERE id=?`, why, o.id); this.db.event(now, 'send_cancelled', { kind: o.kind, why }, o.campaign_id, o.invite_pk); return null; }
+        this.db.run(`UPDATE outbound SET status='SENDING', attempts=attempts+1 WHERE id=?`, o.id);
+        return o;
+      });
+      if (!go) continue;
+      try {
+        const res = await this.transport.send({ from: this.opts.systemFrom, to: go.to_addr, subject: go.subject, text: go.body, messageId: go.message_id, inReplyTo: go.in_reply_to, references: go.references_hdr });
+        this.db.run(`UPDATE outbound SET status='SENT', sent_at=?, provider_receipt=?, status_detail=NULL WHERE id=?`, this.clock.now(), res.receipt, go.id);
+        this.health.lastSendError = null;
+      } catch (e) {
+        const msg = (e as Error).message;
+        this.health.lastSendError = `${new Date(now).toISOString()} ${msg}`;
+        if (e instanceof UncertainSendError) {
+          this.db.run(`UPDATE outbound SET status='UNCERTAIN', status_detail=? WHERE id=?`, `uncertain: ${msg}`, go.id);
+        } else {
+          const attempts = go.attempts + 1;
+          const next = now + Math.min(2 ** attempts, 16) * MIN;
+          const giveUp = attempts >= (this.opts.maxSendAttempts ?? 5) || (go.deadline_at && next > go.deadline_at);
+          this.db.run(`UPDATE outbound SET status=?, status_detail=?, next_attempt_at=? WHERE id=?`, giveUp ? 'FAILED' : 'QUEUED',
+            `${e instanceof SendRejectedError ? 'rejected' : 'error'}: ${msg}`, next, go.id);
+        }
+        this.db.event(now, 'send_error', { kind: go.kind, to: go.to_addr, error: msg }, go.campaign_id, go.invite_pk);
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------- reads
+  campaign(id: number) { return this.db.get('SELECT * FROM campaigns WHERE id = ?', id)!; }
+  invite(pk: number) { return this.db.get('SELECT * FROM invites WHERE pk = ?', pk)!; }
+
+  nextDueAt(): number | null {
+    const now = this.clock.now();
+    const c = this.db.all(`SELECT remind_at, cutoff_at FROM campaigns WHERE status='ACTIVE'`).flatMap(r => [r.remind_at, r.cutoff_at]);
+    const o = this.db.all(`SELECT next_attempt_at FROM outbound WHERE status='QUEUED'`).map(r => r.next_attempt_at);
+    const fut = [...c, ...o].filter(t => t > now);
+    return fut.length ? Math.min(...fut) : null;
+  }
+}
+
+function cleanTerms(t?: ApprovedTerms): ApprovedTerms {
+  const out: ApprovedTerms = {};
+  for (const k of ['exclusivity', 'ad_reuse', 'payment_terms'] as const) if (t?.[k]?.trim()) out[k] = t[k]!.trim();
+  return out;
+}
