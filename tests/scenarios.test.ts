@@ -21,7 +21,7 @@ describe('1. Official single-row roster: 12k ask then yes', () => {
     expect(opening[0].subject).toBe('[INV-001] Glowleaf collaboration: Glow Serum Launch');
     expect(opening[0].body).toContain('₹10,000');
     expect(opening[0].body).toContain('1 Reel and 2 Stories');
-    expect(opening[0].body).toContain('15 December 2026 (2026-12-15)');
+    expect(opening[0].body).toContain('posting deadline of 2026-12-15');
     expect(opening[0].body).not.toContain('14,000');
 
     await h.advance(5);

@@ -12,71 +12,76 @@ const fmtDate = (iso: string) => {
   const d = new Date(iso + 'T00:00:00Z');
   return `${d.getUTCDate()} ${d.toLocaleString('en-GB', { month: 'long', timeZone: 'UTC' })} ${d.getUTCFullYear()} (${iso})`;
 };
-const sign = '\n\nWarm regards,\nGlowleaf Partnerships\n(Reply STOP if you would prefer not to receive further emails from us.)';
+// Creator emails follow the brand's own voice: first name, warm, the whole offer in one sentence, a simple way to say yes.
+const sign = '\n\nWarmly,\nGlowleaf Partnerships';
+const first = (inv: InviteView) => inv.creator_name.trim().split(/\s+/)[0] || inv.creator_name;
+/** "1 Reel and 2 Stories, with a posting deadline of 2026-12-15" */
+const terms = (inv: InviteView) => `${inv.deliverables}, with a posting deadline of ${inv.post_deadline}`;
 
 export const creatorSubject = (inv: InviteView, c: CampaignView) => `[${inv.invite_id}] Glowleaf collaboration: ${c.name}`;
 
 export function opening(inv: InviteView, c: CampaignView) {
-  return `Hi ${inv.creator_name},
+  return `Hi ${first(inv)},
 
-Glowleaf would like to invite you to collaborate on our campaign "${c.name}"${c.product ? ` for ${c.product}` : ''}.
+We love your content and would be thrilled to have you join our ${c.name} campaign!
 
-Deliverables: ${inv.deliverables}
-Posting deadline: ${fmtDate(inv.post_deadline)}
-Fee: ${formatInr(inv.standard_fee_paise)}
+We are offering a fee of ${formatInr(inv.standard_fee_paise)} for ${terms(inv)}. We think your audience will truly adore ${c.product ? c.product : 'this product'} and can't wait to see what you create.
 
-If you are happy to go ahead on these terms, please reply with a clear yes to the fee of ${formatInr(inv.standard_fee_paise)} (for example: "Yes, I agree to ${formatInr(inv.standard_fee_paise)}").${sign}`;
+If you're interested, please reply to this email to accept, and we will share the next steps.${sign}`;
 }
 
 export function reminder(inv: InviteView, c: CampaignView, offerPaise: number) {
-  return `Hi ${inv.creator_name},
+  return `Hi ${first(inv)},
 
-A quick reminder about our invitation for "${c.name}": ${inv.deliverables}, posting by ${fmtDate(inv.post_deadline)}, for a fee of ${formatInr(offerPaise)}.
+Just a quick reminder about our ${c.name} campaign. We'd still love to have you on board!
 
-Could you reply with a clear yes or no?${sign}`;
+The offer is a fee of ${formatInr(offerPaise)} for ${terms(inv)}.
+
+If you're interested, simply reply to this email to accept, or let us know if it's not for you this time.${sign}`;
 }
 
 export function offer(inv: InviteView, c: CampaignView, offerPaise: number, kind: 'REQUESTED' | 'CAP' | 'STANDARD_REAFFIRM' | 'TERMS', termsWording?: { text: string }[]) {
-  const deal = `${inv.deliverables} for "${c.name}", posting by ${fmtDate(inv.post_deadline)}, for a fee of ${formatInr(offerPaise)}`;
-  const terms = termsWording?.length ? `On your question: ${termsWording.map(t => t.text).join(' ')}\n\n` : '';
+  const answer = termsWording?.length ? `On your question: ${termsWording.map(t => t.text).join(' ')}\n\n` : '';
   const lead = {
-    REQUESTED: `Thank you. We can offer ${formatInr(offerPaise)}.`,
-    CAP: `Thank you for your reply. The most we are able to offer for this collaboration is ${formatInr(offerPaise)}.`,
-    STANDARD_REAFFIRM: `Thank you. Our fee for this collaboration is ${formatInr(offerPaise)}.`,
-    TERMS: `Thank you for your question.`,
+    REQUESTED: `Thanks so much for getting back to us! We'd be happy to go with ${formatInr(offerPaise)}.`,
+    CAP: `Thanks so much for getting back to us. The most we're able to offer for this collaboration is ${formatInr(offerPaise)}, and we'd really love to make it work.`,
+    STANDARD_REAFFIRM: `Thanks so much for getting back to us! Our fee for this collaboration is ${formatInr(offerPaise)}.`,
+    TERMS: `Thanks so much for your question!`,
   }[kind];
-  return `Hi ${inv.creator_name},
+  return `Hi ${first(inv)},
 
 ${lead}
 
-${terms}To be clear, the full offer is: ${deal}.
+${answer}So the offer for our ${c.name} campaign is a fee of ${formatInr(offerPaise)} for ${terms(inv)}.
 
-If you agree, please reply with a clear yes to ${formatInr(offerPaise)}.${sign}`;
+If that works for you, please reply to this email to accept, and we will share the next steps.${sign}`;
 }
 
 export function clarify(inv: InviteView, c: CampaignView, offerPaise: number, about: 'fee' | 'general') {
   const q = about === 'fee'
-    ? `We weren't sure which fee you meant. Could you confirm a single amount in rupees?`
-    : `We weren't sure from your reply whether you'd like to go ahead.`;
-  return `Hi ${inv.creator_name},
+    ? `Thanks for your reply! We just want to make sure we've understood the fee you have in mind. Could you confirm it as a single amount in rupees?`
+    : `Thanks for your reply! We just want to make sure we've understood: would you like to go ahead?`;
+  return `Hi ${first(inv)},
 
-${q} The current offer is ${inv.deliverables} for "${c.name}", posting by ${fmtDate(inv.post_deadline)}, for ${formatInr(offerPaise)}.
+${q}
 
-Please reply "Yes" to accept this offer or "No" to decline.${sign}`;
+The current offer for our ${c.name} campaign is a fee of ${formatInr(offerPaise)} for ${terms(inv)}. A simple "Yes" to accept or "No" to pass is perfect.${sign}`;
 }
 
 export function confirmation(inv: InviteView, c: CampaignView, feePaise: number) {
-  return `Hi ${inv.creator_name},
+  return `Hi ${first(inv)},
 
-Thank you — this is confirmed: ${inv.deliverables} for "${c.name}", posting by ${fmtDate(inv.post_deadline)}, for a fee of ${formatInr(feePaise)}.
+Wonderful, you're confirmed for our ${c.name} campaign!
 
-Our brand manager will follow up with any next steps.${sign}`;
+To recap: a fee of ${formatInr(feePaise)} for ${terms(inv)}. Our brand manager will be in touch shortly with the next steps. We can't wait to see what you create.${sign}`;
 }
 
 export function politeRefusal(inv: InviteView, c: CampaignView, maxPaise: number) {
-  return `Hi ${inv.creator_name},
+  return `Hi ${first(inv)},
 
-Thank you for considering "${c.name}". We're not able to go above ${formatInr(maxPaise)} for this collaboration, so we'll leave this one here. We hope to work with you on a future campaign.${sign}`;
+Thank you so much for considering our ${c.name} campaign. Unfortunately we're not able to go above ${formatInr(maxPaise)} for this collaboration, so we'll have to leave this one here.
+
+We truly love your content and hope to work together on a future campaign.${sign}`;
 }
 
 export const ESCALATION_SUBJECT = (inviteId: string) => `ESCALATION [${inviteId}]`;

@@ -9,7 +9,9 @@ export async function stateView(app: App) {
   const { db, clock, engine, cfg } = app;
   const now = clock.now();
   const campaigns = await db.all(`SELECT c.*, (SELECT COUNT(*) FROM invites i WHERE i.campaign_id = c.id) AS invites,
-      (SELECT COUNT(*) FROM invites i WHERE i.campaign_id = c.id AND i.state IN ('AWAITING_REPLY','NEGOTIATING')) AS open
+      (SELECT COUNT(*) FROM invites i WHERE i.campaign_id = c.id AND i.state IN ('AWAITING_REPLY','NEGOTIATING')) AS open,
+      (SELECT COUNT(*) FROM invites i WHERE i.campaign_id = c.id AND i.state = 'CONFIRMED') AS confirmed,
+      (SELECT COALESCE(SUM(agreed_fee_paise), 0) FROM invites i WHERE i.campaign_id = c.id AND i.state = 'CONFIRMED') AS spend
       FROM campaigns c ORDER BY c.id DESC`);
   const uploads = await db.all(`SELECT id, received_at, uploader_email, filename, result, campaign_id, errors_json FROM uploads ORDER BY id DESC LIMIT 20`);
   const suppressions = await db.all(`SELECT email, created_at, evidence FROM suppressions ORDER BY created_at DESC`);
@@ -33,11 +35,42 @@ export async function stateView(app: App) {
     timing: cfg.timing,
     campaigns: campaigns.map(c => ({
       id: c.id, name: c.name, manager: c.manager_email, reportEmail: c.report_email ?? c.manager_email, product: c.product, status: c.status, invites: c.invites, open: c.open,
+      confirmed: c.confirmed, spend: inr(c.spend),
       uploadAt: iso(c.upload_at), remindAt: iso(c.remind_at), cutoffAt: iso(c.cutoff_at), summaryDueAt: iso(c.summary_due_at),
       elapsedMin: Math.round((now - c.upload_at) / 60000), completedAt: iso(c.completed_at), terms: JSON.parse(c.terms_json),
     })),
     uploads: uploads.map(u => ({ ...u, received_at: iso(u.received_at), errors: u.errors_json ? JSON.parse(u.errors_json) : null })),
     suppressions: suppressions.map(s => ({ ...s, created_at: iso(s.created_at) })),
+    dashboard: await dashboardView(app),
+  };
+}
+
+/** Totals across every campaign for the Overview dashboard. Only counts and sums of real records. */
+export async function dashboardView(app: App) {
+  const { db } = app;
+  const inv = (await db.get(`SELECT COUNT(*) AS total,
+      COUNT(*) FILTER (WHERE state = 'CONFIRMED') AS confirmed,
+      COUNT(*) FILTER (WHERE state IN ('AWAITING_REPLY','NEGOTIATING')) AS open,
+      COUNT(*) FILTER (WHERE state = 'AWAITING_REPLY') AS awaiting,
+      COUNT(*) FILTER (WHERE state = 'NEGOTIATING') AS negotiating,
+      COUNT(*) FILTER (WHERE state = 'DECLINED') AS declined,
+      COUNT(*) FILTER (WHERE state = 'NO_RESPONSE') AS no_response,
+      COUNT(*) FILTER (WHERE state = 'ESCALATED') AS escalated,
+      COUNT(*) FILTER (WHERE human_replied = 1) AS replied,
+      COALESCE(SUM(agreed_fee_paise) FILTER (WHERE state = 'CONFIRMED'), 0) AS spend,
+      COALESCE(SUM(standard_fee_paise) FILTER (WHERE state = 'CONFIRMED'), 0) AS standard
+    FROM invites`))!;
+  const out = await db.all(`SELECT status, COUNT(*) AS n FROM outbound GROUP BY status`);
+  const n = (s: string) => Number(out.find(o => o.status === s)?.n ?? 0);
+  const replies = Number((await db.get(`SELECT COUNT(*) AS n FROM inbound WHERE status = 'PROCESSED'`))!.n);
+  return {
+    campaigns: Number((await db.get(`SELECT COUNT(*) AS n FROM campaigns`))!.n),
+    creators: inv.total, confirmed: inv.confirmed, open: inv.open, replied: inv.replied,
+    outcomes: { confirmed: inv.confirmed, negotiating: inv.negotiating, awaiting: inv.awaiting, declined: inv.declined, noResponse: inv.no_response, escalated: inv.escalated },
+    spend: inr(inv.spend), spendPaise: inv.spend,
+    avgDeal: inv.confirmed ? inr(Math.round(inv.spend / inv.confirmed)) : null,
+    standardOfConfirmed: inr(inv.standard), aboveStandard: inr(inv.spend - inv.standard), aboveStandardPaise: inv.spend - inv.standard,
+    emails: { sent: n('SENT'), waiting: n('QUEUED') + n('SENDING') + n('UNCERTAIN'), failed: n('FAILED'), cancelled: n('CANCELLED'), repliesRead: replies },
   };
 }
 

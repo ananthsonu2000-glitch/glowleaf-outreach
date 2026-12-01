@@ -5,7 +5,8 @@ import { EMPTY, type Extraction, type Interpreter, type InterpretContext } from 
 import { GeminiInterpreter, type FetchLike } from '../src/interpret/gemini.js';
 import { FixtureInterpreter } from '../src/interpret/fixture.js';
 import { parseAmount, replyFeeAmbiguity } from '../src/money.js';
-import { officialSpec } from '../src/samples.js';
+import { officialSpec, syntheticFourSpec } from '../src/samples.js';
+import { dashboardView } from '../src/views.js';
 
 /** An interpreter that returns whatever a (possibly misbehaving) model would return. */
 class Scripted implements Interpreter {
@@ -235,6 +236,44 @@ describe('Amount normalization', () => {
     expect(parseAmount('12k or 13k')).toMatchObject({ ok: false });
     expect(replyFeeAmbiguity('Posting by 2026-12-15 is fine, 1 Reel and 2 Stories')).toBeNull();
     expect(replyFeeAmbiguity('somewhere between 12000 and 15000')).toBe('multiple_amounts');
+  });
+});
+
+describe('Creator emails in the brand voice', () => {
+  it('opening offer: first name, warm, the whole offer in one sentence, reply to accept', async () => {
+    const h = await Harness.create(); await h.upload(officialSpec(), { product: 'Vitamin C Glow Serum' });
+    const body = (await h.sentTo('riya.kapoor@example.com'))[0].body;
+    expect(body).toBe(`Hi Riya,
+
+We love your content and would be thrilled to have you join our Glow Serum Launch campaign!
+
+We are offering a fee of ₹10,000 for 1 Reel and 2 Stories, with a posting deadline of 2026-12-15. We think your audience will truly adore Vitamin C Glow Serum and can't wait to see what you create.
+
+If you're interested, please reply to this email to accept, and we will share the next steps.
+
+Warmly,
+Glowleaf Partnerships`);
+    expect(body).not.toContain('14,000'); // never the private maximum
+  });
+  it('a bare reply to accept confirms at the offered fee', async () => {
+    const h = await Harness.create(); await h.upload();
+    await h.reply('INV-001', 'Yes, I accept!');
+    expect((await h.inv('INV-001'))).toMatchObject({ state: 'CONFIRMED', agreed_fee_paise: 1_000_000 });
+    expect((await h.sentTo('riya.kapoor@example.com')).at(-1).body).toMatch(/^Hi Riya,\n\nWonderful, you're confirmed/);
+  });
+});
+
+describe('Overview dashboard numbers', () => {
+  it('counts outcomes, replies, emails and spend across campaigns from real records', async () => {
+    const h = await Harness.create(); await h.upload(syntheticFourSpec());
+    await h.reply('INV-001', 'Could you do 12k?');
+    await h.reply('INV-001', 'Yes, agreed');
+    await h.reply('INV-002', 'Thanks, but I am not interested.');
+    const d = await dashboardView(h.app);
+    expect(d).toMatchObject({ campaigns: 1, creators: 4, confirmed: 1, replied: 2, open: 2,
+      outcomes: { confirmed: 1, declined: 1, awaiting: 2, negotiating: 0, noResponse: 0, escalated: 0 },
+      spend: '₹12,000', avgDeal: '₹12,000', standardOfConfirmed: '₹10,000', aboveStandard: '₹2,000' });
+    expect(d.emails).toMatchObject({ sent: 6, failed: 0, repliesRead: 3 }); // 4 openings + offer + confirmation
   });
 });
 

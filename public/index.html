@@ -138,6 +138,34 @@ button, input, textarea, select { font: inherit; color: inherit; }
 .tally .hot { background: var(--warn-soft); }
 .tally .hot b, .tally .hot span { color: var(--warn); }
 
+/* ---------- dashboard (overview) */
+.dash { display: flex; flex-direction: column; gap: 16px; }
+.dash-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px 24px; }
+.kpis { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; }
+.kpi { background: #fff; border-radius: 12px; padding: 16px 18px 18px; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.kpi .k { font-size: 14px; color: var(--p-muted); }
+.kpi b { font: 500 34px/1.05 var(--font-display); letter-spacing: -0.03em; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.kpi .s { font-size: 14px; color: var(--p-muted); }
+.kpi.lead { background: var(--p-accent); color: var(--p-accent-ink); }
+.kpi.lead .k, .kpi.lead .s { color: #cfe5e3; }
+.bar { display: flex; height: 16px; border-radius: 8px; overflow: hidden; background: var(--paper-2); gap: 2px; }
+.bar i { display: block; min-width: 4px; transition: flex-grow .6s var(--ease); }
+.legend { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px 18px; margin-top: 18px; }
+.legend div { display: grid; grid-template-columns: 10px minmax(0, 1fr) auto; gap: 8px; align-items: center; font-size: 15px; }
+.legend .dot { width: 10px; height: 10px; border-radius: 3px; }
+.legend b { font-weight: 600; font-variant-numeric: tabular-nums; }
+.o-confirmed { background: var(--p-accent); } .o-negotiating { background: #5b86b0; } .o-awaiting { background: #a9c3dc; }
+.o-declined { background: #c9737e; } .o-noResponse { background: #b4bcc6; } .o-escalated { background: #d9a441; }
+.rows { display: flex; flex-direction: column; }
+.rows div { display: flex; justify-content: space-between; gap: 16px; padding: 11px 0; border-top: 1px solid var(--line); font-size: 15px; }
+.rows div:first-child { border-top: 0; padding-top: 2px; }
+.rows b { font-weight: 600; font-variant-numeric: tabular-nums; }
+.rows .warn b { color: var(--bad); }
+.dash .table td.num, .dash .table th.num { text-align: right; }
+.dash .grid2 { align-items: stretch; }
+@media (max-width: 1180px) { .kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@media (max-width: 720px) { .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } .kpi b { font-size: 28px; } .legend { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
 /* ---------- tables */
 .table { width: 100%; border-collapse: collapse; background: #fff; border-radius: 14px; overflow: hidden; }
 .table th { text-align: left; font-size: 14px; font-weight: 500; color: var(--p-muted); padding: 14px 18px; background: var(--paper-2); }
@@ -417,13 +445,19 @@ async function renderOverview() {
       <p class="lede">Upload a roster and every creator gets the standard fee by email. Replies are negotiated inside your limits, and you hear back once, within two hours.</p></div>
       <a class="btn primary" href="#/upload">Upload a roster</a></div>
     <div id="ovConn"></div>
-    <div id="ovLive"></div>
+    <section class="dash" aria-labelledby="dashH">
+      <div class="dash-head"><h2 id="dashH">Dashboard</h2><p class="muted small" id="dashSub"></p></div>
+      <div id="ovDash"></div>
+    </section>
+    <section class="stack" style="gap:12px" aria-labelledby="liveH"><h2 id="liveH">Current campaign</h2><div id="ovLive"></div></section>
     <div class="grid2">
       <section class="panel" aria-labelledby="attnH"><h2 id="attnH">Needs your decision</h2><div id="ovAttn"></div></section>
       <section class="panel tint" aria-labelledby="recentH"><h2 id="recentH">Recent campaigns</h2><div id="ovRecent"></div></section>
     </div>`);
   // connection banner only when something blocks sending
   region('ovConn', s.mailReady ? '' : connHtml(s));
+  $('#dashSub').textContent = s.dashboard.campaigns ? `All ${s.dashboard.campaigns} campaign${s.dashboard.campaigns === 1 ? '' : 's'}, updated live` : 'Fills in after your first upload';
+  region('ovDash', dashHtml(s));
   const camps = s.campaigns.slice(0, 6);
   const views = await Promise.all(camps.map(c => api('/api/campaigns/' + c.id).then(v => ({ c, v }))));
   const attn = [];
@@ -438,6 +472,37 @@ async function renderOverview() {
   const live = s.campaigns.find(c => c.status !== 'COMPLETE') ?? s.campaigns[0];
   region('ovLive', live ? windowHtml(live, views.find(x => x.c.id === live.id)?.v) : `<div class="empty-big"><h2>No campaign yet</h2><p>Upload a roster with a Creators tab and an Invitations tab. The two-hour window starts the moment it is accepted.</p><a class="btn primary" href="#/upload">Upload a roster</a></div>`);
   region('ovRecent', camps.length ? `<div class="attn">${camps.map(c => `<a href="#/campaign/${c.id}">${st(c.status)}<span><b>${esc(c.name)}</b><span class="why" style="display:block">${c.invites} creator${c.invites === 1 ? '' : 's'} · uploaded ${fmtT(c.uploadAt)}</span></span><span aria-hidden="true">Open</span></a>`).join('')}</div>` : '<p class="empty">Campaigns you upload are listed here.</p>');
+}
+
+// Overview dashboard: totals across every campaign. Only counts and sums of real records.
+function dashHtml(s) {
+  const d = s.dashboard, pct = (a, b) => b ? Math.round(a / b * 100) + '%' : '—';
+  const kpis = [
+    ['Committed spend', d.spend ?? '₹0', d.confirmed ? `${d.avgDeal} average per deal` : 'No deals confirmed yet', true],
+    ['Creators contacted', d.creators, `across ${d.campaigns} campaign${d.campaigns === 1 ? '' : 's'}`],
+    ['Confirmed', d.confirmed, d.creators ? `${pct(d.confirmed, d.creators)} of creators contacted` : 'none yet'],
+    ['Replied', pct(d.replied, d.creators), `${d.replied} of ${d.creators} creator${d.creators === 1 ? '' : 's'}`],
+    ['Above standard fees', d.confirmed ? (d.aboveStandardPaise > 0 ? '+' : '') + d.aboveStandard : '—', d.confirmed ? `on ${d.standardOfConfirmed} of standard fees` : 'after the first deal'],
+  ].map(([k, v, sub, lead]) => `<div class="kpi${lead ? ' lead' : ''}"><span class="k">${esc(k)}</span><b>${esc(String(v))}</b><span class="s">${esc(sub)}</span></div>`).join('');
+  const O = [['confirmed', 'Confirmed'], ['negotiating', 'Negotiating'], ['awaiting', 'Awaiting reply'], ['declined', 'Declined'], ['noResponse', 'No response'], ['escalated', 'Escalated']];
+  const total = O.reduce((n, [k]) => n + d.outcomes[k], 0);
+  const bar = total ? `<div class="bar" role="img" aria-label="${O.map(([k, n]) => `${n} ${d.outcomes[k]}`).join(', ')}">${O.filter(([k]) => d.outcomes[k]).map(([k, n]) => `<i class="o-${k}" style="flex-grow:${d.outcomes[k]}" title="${n}: ${d.outcomes[k]}"></i>`).join('')}</div>`
+    : `<div class="bar"></div>`;
+  const legend = `<div class="legend">${O.map(([k, n]) => `<div><span class="dot o-${k}"></span><span>${n}</span><b>${d.outcomes[k]}</b></div>`).join('')}</div>`;
+  const e = d.emails;
+  const mail = `<div class="rows"><div><span>Emails sent</span><b>${e.sent}</b></div><div><span>Waiting to send</span><b>${e.waiting}</b></div>`
+    + `<div class="${e.failed ? 'warn' : ''}"><span>Failed to send</span><b>${e.failed}</b></div><div><span>Creator replies read</span><b>${e.repliesRead}</b></div>`
+    + `<div><span>Still negotiating</span><b>${d.open}</b></div></div>`;
+  const rows = s.campaigns.map(c => `<tr tabindex="0" data-href="#/campaign/${c.id}"><td><b>${esc(c.name)}</b><span class="sub">uploaded ${fmtT(c.uploadAt)}</span></td>`
+    + `<td>${st(c.status)}</td><td class="num">${c.invites}<span class="sub lbl">${c.invites === 1 ? 'creator' : 'creators'}</span></td><td class="num">${c.confirmed}<span class="sub lbl">confirmed</span></td>`
+    + `<td class="num"><b>${esc(c.spend ?? '₹0')}</b><span class="sub lbl">spend</span></td>`
+    + `<td><span class="sub" style="color:inherit">${esc(c.reportEmail)}</span></td></tr>`).join('');
+  return `<div class="kpis">${kpis}</div>
+    <div class="grid2">
+      <section class="panel" aria-labelledby="outH"><h2 id="outH">How invitations ended</h2><p class="muted small" style="margin:6px 0 16px">${total ? `${total} invitation${total === 1 ? '' : 's'}` : 'No invitations yet'}</p>${bar}${legend}</section>
+      <section class="panel" aria-labelledby="mailH"><h2 id="mailH">Email activity</h2>${mail}</section>
+    </div>
+    ${rows ? `<table class="table"><thead><tr><th>Campaign</th><th>Status</th><th class="num">Creators</th><th class="num">Confirmed</th><th class="num">Spend</th><th>Manager</th></tr></thead><tbody>${rows}</tbody></table>` : ''}`;
 }
 
 function windowHtml(c, v, inPage) {
