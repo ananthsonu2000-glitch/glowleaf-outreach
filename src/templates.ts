@@ -119,12 +119,37 @@ Thank you so much for considering our ${c.name} campaign. Unfortunately we're no
 We truly love your content and hope to work together on a future campaign.${sign}`;
 }
 
-export const ESCALATION_SUBJECT = (inviteId: string) => `ESCALATION [${inviteId}]`;
+/** After the manager approves the creator's terms: their answer, the full offer, and a simple way to accept. */
+export function managerOffer(inv: InviteView, c: CampaignView, offerPaise: number, wording: string | null) {
+  return `Hi ${first(inv)},
+
+Thank you so much for your patience while we checked with our team!
+
+${wording ? `On your question: ${wording}\n\n` : ''}So the offer for our ${c.name} campaign is a fee of ${formatInr(offerPaise)} for ${terms(inv)}.
+
+If that works for you, please reply to this email to accept, and we will share the next steps.${sign}`;
+}
+
+/** The manager could not accept the creator's terms. */
+export function managerDecline(inv: InviteView, c: CampaignView) {
+  return `Hi ${first(inv)},
+
+Thank you so much for your patience while we checked with our team. Unfortunately we're not able to accommodate this for our ${c.name} campaign, so we'll have to leave this one here.
+
+We truly love your content and hope to work together on a future campaign.${sign}`;
+}
+
+export const ESCALATION_SUBJECT =(inviteId: string) => `ESCALATION [${inviteId}]`;
 export function escalation(p: {
   inviteId: string; campaign: string; creatorName: string; creatorEmail: string; creatorWords: string;
-  lastOfferPaise: number | null; decision: string; detail: string[];
+  lastOfferPaise: number | null; decision: string; detail: string[]; resolveUrl?: string | null;
 }) {
-  return `Invitation ${p.inviteId} needs your decision. The automated thread for this invitation is now closed (ESCALATED); please handle it directly with the creator.
+  return `Invitation ${p.inviteId} needs your decision. The desk has paused this conversation (ESCALATED) and sent the creator nothing further.
+
+How to resolve it${p.resolveUrl ? `: ${p.resolveUrl}` : ' (open this creator in the console)'}
+- Approve: write the wording to send about their question (and the fee); the desk sends it in the same thread and waits for their yes.
+- Agreed directly: if you settled it with the creator yourself, record the fee; it counts as confirmed.
+- Decline: the desk sends the creator a polite closing note.
 
 Campaign: ${p.campaign}
 Creator: ${p.creatorName} <${p.creatorEmail}>
@@ -164,6 +189,8 @@ const REASON_TEXT: Record<string, string> = {
   no_human_reply: 'no reply within the window',
   material_condition: 'the creator raised terms the brief does not cover (see the ESCALATION email)',
   'technical:interpretation_failed': 'the reply could not be read automatically (see the ESCALATION email)',
+  manager_agreed: 'agreed directly with the manager after an escalation',
+  manager_declined: "the manager declined the creator's terms",
 };
 
 /**

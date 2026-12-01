@@ -95,6 +95,8 @@ describe('3. Escalations and covered terms', () => {
     expect(esc[0].body).toContain('Glow Serum Launch');
     expect(esc[0].body).toContain('Last offer sent: ₹10,000');
     expect((await h.sentTo(RIYA))).toHaveLength(1); // only the opening
+    expect((await h.summary())).toHaveLength(0);    // held while the manager can still decide
+    await h.advance(116);
     expect(summaryStatusLines((await h.summary())[0].body)).toBe('INV-001 | ESCALATED | -');
   });
   it('"Do you require exclusivity?" on INV-004 → ESCALATION [INV-004] with the dynamic ID', async () => {

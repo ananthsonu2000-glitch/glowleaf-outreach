@@ -313,6 +313,89 @@ describe('Needs time, and refusals get a reply', () => {
   });
 });
 
+describe('Resolving an escalation', () => {
+  const RIYA = 'riya.kapoor@example.com';
+  const ESC ='₹12k works if you also want ad rights';
+  const escalated = async () => {
+    const h = await Harness.create(); await h.upload();
+    await h.reply('INV-001', ESC);
+    const inv = await h.inv('INV-001');
+    expect(inv.state).toBe('ESCALATED');
+    return { h, pk: inv.pk as number };
+  };
+
+  it('the escalation email links to the decision panel and lists the three choices', async () => {
+    const { h } = await escalated();
+    const mail = (await h.sent({ subject: 'ESCALATION [INV-001]' }))[0].body;
+    expect(mail).toMatch(/How to resolve it: http:\/\/localhost:\d+\/#\/invite\/\d+/);
+    expect(mail).toContain('- Approve:'); expect(mail).toContain('- Agreed directly:'); expect(mail).toContain('- Decline:');
+  });
+
+  it('approve: sends the wording and the offer in the thread, reopens it, and a clear yes confirms without re-escalating', async () => {
+    const { h, pk } = await escalated();
+    const r = await h.engine.resolveEscalation(pk, { action: 'approve', wording: 'Yes, we would like to use the Reel in paid ads for 30 days, at no extra cost.', feePaise: 1_200_000 });
+    await h.tick();
+    expect(r).toMatchObject({ ok: true, state: 'NEGOTIATING' });
+    expect((await h.inv('INV-001'))).toMatchObject({ state: 'NEGOTIATING', last_offer_paise: 1_200_000, last_offer_kind: 'MANAGER' });
+    const offer = (await h.sentTo(RIYA)).at(-1);
+    expect(offer.body).toContain('Thank you so much for your patience while we checked with our team!');
+    expect(offer.body).toContain('On your question: Yes, we would like to use the Reel in paid ads for 30 days, at no extra cost.');
+    expect(offer.body).toContain('a fee of ₹12,000 for 1 Reel and 2 Stories');
+    expect(offer.in_reply_to).toMatch(/^<.+>$/); // in the creator's thread
+    // The creator's yes mentions ads again: the approved wording covers it, so it confirms instead of escalating.
+    await h.reply('INV-001', 'Great, yes agreed. Ads for 30 days is fine.');
+    expect((await h.inv('INV-001'))).toMatchObject({ state: 'CONFIRMED', agreed_fee_paise: 1_200_000 });
+    expect((await h.sent({ subject: 'ESCALATION [INV-001]' }))).toHaveLength(1);
+  });
+
+  it('agreed directly: confirmed at the manager\'s fee, counted on the dashboard, optional confirmation email', async () => {
+    const { h, pk } = await escalated();
+    expect((await dashboardView(h.app)).outcomes.escalated).toBe(1);
+    await h.engine.resolveEscalation(pk, { action: 'agreed', feePaise: 1_350_000 });
+    await h.tick();
+    expect((await h.inv('INV-001'))).toMatchObject({ state: 'CONFIRMED', agreed_fee_paise: 1_350_000, terminal_reason: 'manager_agreed' });
+    expect((await h.sentTo(RIYA)).at(-1).body).toMatch(/Wonderful, you're confirmed/);
+    const d = await dashboardView(h.app);
+    expect(d).toMatchObject({ confirmed: 1, spend: '₹13,500', outcomes: { escalated: 0, confirmed: 1 } });
+    expect(summaryStatusLines((await h.summary())[0].body)).toBe('INV-001 | CONFIRMED | 13500');
+  });
+
+  it('decline: closed with a polite note (or silently when unticked)', async () => {
+    const { h, pk } = await escalated();
+    await h.engine.resolveEscalation(pk, { action: 'decline' });
+    await h.tick();
+    expect((await h.inv('INV-001'))).toMatchObject({ state: 'DECLINED', terminal_reason: 'manager_declined' });
+    expect((await h.sentTo(RIYA)).at(-1).body).toContain("Unfortunately we're not able to accommodate this");
+    const b = await escalated();
+    const before = (await b.h.sentTo(RIYA)).length;
+    await b.h.engine.resolveEscalation(b.pk, { action: 'decline', notifyCreator: false });
+    await b.h.tick();
+    expect((await b.h.sentTo(RIYA))).toHaveLength(before);
+  });
+
+  it('the summary waits for an open escalation until the cutoff, then reports it as ESCALATED', async () => {
+    const { h } = await escalated();
+    expect((await h.summary())).toHaveLength(0); // held
+    await h.advance(116);
+    expect(summaryStatusLines((await h.summary())[0].body)).toBe('INV-001 | ESCALATED | -');
+  });
+
+  it('after the window closes, approve is refused but agreed/decline still work; non-escalated invites are refused', async () => {
+    const { h, pk } = await escalated();
+    await h.advance(116);
+    expect((await h.engine.resolveEscalation(pk, { action: 'approve', wording: 'ok' }))).toMatchObject({ ok: false });
+    expect((await h.engine.resolveEscalation(pk, { action: 'agreed', feePaise: 1_200_000 }))).toMatchObject({ ok: true, state: 'CONFIRMED' });
+    expect((await h.engine.resolveEscalation(pk, { action: 'decline' }))).toMatchObject({ ok: false });
+    expect((await dashboardView(h.app))).toMatchObject({ confirmed: 1, spend: '₹12,000' });
+  });
+
+  it('approve needs wording when the creator asked about terms, and a positive fee', async () => {
+    const { h, pk } = await escalated();
+    expect((await h.engine.resolveEscalation(pk, { action: 'approve', wording: '' }))).toMatchObject({ ok: false });
+    expect((await h.engine.resolveEscalation(pk, { action: 'agreed', feePaise: 0 }))).toMatchObject({ ok: false });
+  });
+});
+
 describe('Overview dashboard numbers', () => {
   it('counts outcomes, replies, emails and spend across campaigns from real records', async () => {
     const h = await Harness.create(); await h.upload(syntheticFourSpec());

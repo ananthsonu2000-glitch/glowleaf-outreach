@@ -98,6 +98,13 @@ export async function handle(app: App, req: http.IncomingMessage, res: http.Serv
       await app.engine.tick();
       return send(200, r);
     }
+    const resolve = p.match(/^\/api\/invites\/(\d+)\/resolve$/);
+    if (resolve) {
+      const fee = b.fee === undefined || b.fee === null || String(b.fee).trim() === '' ? undefined : Math.round(Number(String(b.fee).replace(/[₹,\s]/g, '')) * 100);
+      const r = await app.engine.resolveEscalation(Number(resolve[1]), { action: b.action, wording: b.wording, feePaise: fee, notifyCreator: b.notify !== false });
+      if (r.ok) await app.engine.tick();
+      return r.ok ? send(200, r) : send(400, { error: r.error });
+    }
     const del = p.match(/^\/api\/campaigns\/(\d+)\/delete$/);
     if (del) {
       // An explicit confirmation word is required, so a stray request can't wipe a campaign.

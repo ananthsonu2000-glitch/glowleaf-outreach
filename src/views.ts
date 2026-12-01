@@ -114,7 +114,11 @@ export async function inviteView(app: App, pk: number) {
   return {
     invite: { pk: inv.pk, inviteId: inv.invite_id, creator: inv.creator_name, email: inv.creator_email, state: inv.state, reason: inv.terminal_reason,
       standard: inr(inv.standard_fee_paise), lastOffer: inr(inv.last_offer_paise), agreed: inr(inv.agreed_fee_paise), consent: inv.consent_evidence,
-      deliverables: inv.deliverables, postDeadline: inv.post_deadline, campaignId: inv.campaign_id },
+      deliverables: inv.deliverables, postDeadline: inv.post_deadline, campaignId: inv.campaign_id,
+      max: inr(inv.max_fee_paise), lastOfferRupees: inv.last_offer_paise !== null ? inv.last_offer_paise / 100 : null,
+      escalation: inv.escalation_json ? JSON.parse(inv.escalation_json) : null,
+      resolution: inv.resolution_json ? JSON.parse(inv.resolution_json) : null,
+      windowOpen: await (async () => { const c = await db.get('SELECT status, cutoff_at FROM campaigns WHERE id = ?', inv.campaign_id); return !!c && c.status === 'ACTIVE' && app.clock.now() < c.cutoff_at; })() },
     timeline: timeline.map(x => ({ ...x, t: iso(x.t) })),
     lastCreatorFacing: (await db.get(`SELECT subject, message_id FROM outbound WHERE invite_pk = ? AND audience='CREATOR' AND status='SENT' ORDER BY id DESC LIMIT 1`, pk)) ?? null,
   };

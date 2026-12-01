@@ -138,6 +138,18 @@ button, input, textarea, select { font: inherit; color: inherit; }
 .tally .hot { background: var(--warn-soft); }
 .tally .hot b, .tally .hot span { color: var(--warn); }
 
+/* ---------- escalation decision */
+.resolve { border: 2px solid var(--warn-soft); }
+.asked { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+.asked div { background: var(--warn-soft); border-radius: 10px; padding: 10px 12px; display: flex; flex-direction: column; gap: 2px; }
+.asked span { font-size: 13px; font-weight: 600; color: var(--warn); }
+.asked q { font-size: 15px; quotes: "“" "”"; }
+.seg { display: flex; gap: 4px; background: var(--paper-2); border-radius: 10px; padding: 4px; margin: 18px 0 16px; flex-wrap: wrap; }
+.seg button { flex: 1 1 auto; border: 0; background: transparent; border-radius: 8px; padding: 8px 10px; font-weight: 500; font-size: 14px; cursor: pointer; min-height: 38px; }
+.seg button[aria-selected="true"] { background: #fff; box-shadow: 0 1px 2px rgba(0,0,0,.08); }
+.res-pane textarea { min-height: 88px; }
+.check { display: flex; gap: 8px; align-items: center; font-size: 15px; }
+
 /* ---------- dashboard (overview) */
 .dash { display: flex; flex-direction: column; gap: 16px; }
 .dash-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px 24px; }
@@ -357,13 +369,13 @@ const fmtClock = iso => iso ? new Date(iso).toLocaleTimeString('en-IN', { timeZo
 // The last email we sent this creator, so a row shows what it is waiting on.
 const stepText = s => {
   if (!s) return '';
-  const what = { OPENING: 'Opening offer', REMINDER: 'Reminder', OFFER: 'New offer', CAP_COUNTER: 'Final counter at the maximum', CLARIFY: 'Asked to clarify', CONFIRMATION: 'Confirmation', POLITE_REFUSAL: 'Polite refusal', TIME_ACK: 'Gave them time; asked when they\'ll decide', DECLINE_CHECK: 'Asked what didn\'t work', DECLINE_THANKS: 'Thank-you' }[s.kind] ?? s.kind;
+  const what = { OPENING: 'Opening offer', REMINDER: 'Reminder', OFFER: 'New offer', CAP_COUNTER: 'Final counter at the maximum', CLARIFY: 'Asked to clarify', CONFIRMATION: 'Confirmation', POLITE_REFUSAL: 'Polite refusal', TIME_ACK: 'Gave them time; asked when they\'ll decide', DECLINE_CHECK: 'Asked what didn\'t work', DECLINE_THANKS: 'Thank-you', MANAGER_OFFER: 'Your approved offer', MANAGER_DECLINE: 'Closing note' }[s.kind] ?? s.kind;
   const how = { SENT: 'sent', QUEUED: 'queued', SENDING: 'sending', UNCERTAIN: 'send unconfirmed', FAILED: 'failed to send', CANCELLED: 'cancelled' }[s.status] ?? s.status.toLowerCase();
   return `${what} ${how}`;
 };
 const label = s => ({ AWAITING_REPLY: 'Awaiting reply', NEGOTIATING: 'Negotiating', CONFIRMED: 'Confirmed', DECLINED: 'Declined', NO_RESPONSE: 'No response', ESCALATED: 'Escalated', RUNNING: 'Running', COMPLETE: 'Summary sent' }[s] ?? (s ? s.charAt(0) + s.slice(1).toLowerCase().replace(/_/g, ' ') : ''));
 const st = s => `<span class="st st-${esc(s)}">${esc(label(s))}</span>`;
-const kindName = k => ({ OPENING: 'Opening offer', OFFER: 'Offer', CAP_COUNTER: 'Counter at maximum', CLARIFY: 'Clarification', REMINDER: 'Reminder', CONFIRMATION: 'Confirmation', POLITE_REFUSAL: 'Polite refusal', TIME_ACK: 'Needs time: acknowledged', DECLINE_CHECK: 'Refusal check-in', DECLINE_THANKS: 'Closing thank-you', ESCALATION: 'Escalation to manager', SUMMARY: 'Summary to manager', DIAGNOSTIC: 'Roster diagnostic' }[k] ?? k);
+const kindName = k => ({ OPENING: 'Opening offer', OFFER: 'Offer', CAP_COUNTER: 'Counter at maximum', CLARIFY: 'Clarification', REMINDER: 'Reminder', CONFIRMATION: 'Confirmation', POLITE_REFUSAL: 'Polite refusal', TIME_ACK: 'Needs time: acknowledged', DECLINE_CHECK: 'Refusal check-in', DECLINE_THANKS: 'Closing thank-you', MANAGER_OFFER: 'Offer approved by the manager', MANAGER_DECLINE: 'Manager declined (closing note)', ESCALATION: 'Escalation to manager', SUMMARY: 'Summary to manager', DIAGNOSTIC: 'Roster diagnostic' }[k] ?? k);
 const reasonText = r => r ? r.replace(/_/g, ' ') : '';
 const api = async (path, body) => {
   const r = await fetch(path, body ? { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : {});
@@ -665,6 +677,7 @@ async function renderInvite(pk) {
     <div class="grid2">
       <section aria-labelledby="thH"><h2 id="thH" style="margin-bottom:16px">Thread</h2><div class="thread" id="iThread"></div></section>
       <div class="stack">
+        <div id="iResolve"></div>
         <section class="panel" aria-labelledby="dealH"><h2 id="dealH">The deal</h2><div id="iFacts"></div></section>
         ${local ? `<section class="panel tint" aria-labelledby="repH"><h2 id="repH">Reply as ${esc(i.creator)}</h2>
           <p class="muted small" style="margin-top:6px">Practice only. Real creators reply by email.</p>
@@ -683,6 +696,7 @@ async function renderInvite(pk) {
     </div>`);
   if (local && !$('#chips').children.length) $('#chips').innerHTML = CHIPS.map(c => `<button data-chip="${esc(c)}">${esc(c)}</button>`).join('');
   region('iState', st(i.state) + (i.reason ? `<p class="muted small" style="margin-top:6px">${esc(reasonText(i.reason))}</p>` : ''));
+  region('iResolve', i.state === 'ESCALATED' ? resolveHtml(i) : (i.resolution ? resolvedNote(i.resolution) : ''));
   region('iFacts', `<p class="money num" style="margin-top:14px">${esc(i.agreed ?? i.lastOffer ?? i.standard)}</p>
     <p class="muted small" style="margin:6px 0 20px">${i.agreed ? 'Agreed fee' : i.lastOffer ? 'Last offer, not yet accepted' : 'Standard fee'}</p>
     <div class="facts">
@@ -696,6 +710,63 @@ async function renderInvite(pk) {
   const sig = JSON.stringify(v.timeline.map(t => [t.type, t.id ?? t.t, t.status]));
   region('iThread', v.timeline.map(threadItem).join('') || '<p class="empty">Nothing yet.</p>', sig);
 }
+// ---------------------------------------------------------------- escalation: the manager's decision
+const KIND_TEXT = { EXCLUSIVITY: 'Exclusivity', AD_REUSE: 'Using the content in ads', PAYMENT_TERMS: 'Payment terms', TIMELINE_CHANGE: 'A different date', DELIVERABLE_CHANGE: 'Different deliverables', OTHER: 'Other terms' };
+function resolveHtml(i) {
+  const e = i.escalation || {}, conds = e.conditions || [], tech = String(e.reason || '').startsWith('technical');
+  const asked = conds.length
+    ? `<div class="asked">${conds.map(c => `<div><span>${esc(KIND_TEXT[c.kind] || c.kind)}</span><q>${esc(c.evidence)}</q></div>`).join('')}</div>`
+    : `<p class="muted small" style="margin-top:8px">${tech ? "Their reply couldn't be read automatically. Read it in the thread, then choose below." : 'Read their reply in the thread, then choose below.'}</p>`;
+  const fee = i.lastOfferRupees ?? '';
+  return `<section class="panel resolve" aria-labelledby="resH">
+    <h2 id="resH">Your decision</h2>
+    <p class="muted small" style="margin-top:6px">The desk paused this conversation and has sent ${esc(i.creator)} nothing further.</p>
+    ${conds.length ? `<h3 style="margin-top:16px;font-size:15px">What they asked</h3>` : ''}${asked}
+    <div class="seg" role="tablist" aria-label="Resolution">
+      <button role="tab" data-act="res-tab" data-tab="approve" aria-selected="true">Approve and send</button>
+      <button role="tab" data-act="res-tab" data-tab="agreed" aria-selected="false">Agreed directly</button>
+      <button role="tab" data-act="res-tab" data-tab="decline" aria-selected="false">Decline</button>
+    </div>
+    <div class="res-pane" data-pane="approve">
+      ${i.windowOpen ? `
+      ${conds.length ? `<label class="field">Your answer to their question<textarea id="resWording" placeholder="e.g. Yes, we'd like to use the Reel in paid ads for 30 days, at no extra cost."></textarea></label>` : ''}
+      <label class="field" style="margin-top:12px">Fee to offer (₹)<input id="resFeeA" inputmode="numeric" value="${esc(String(fee))}"><small>Last offer ${esc(i.lastOffer ?? '—')} · roster maximum ${esc(i.max)}</small></label>
+      <p class="muted small" style="margin-top:10px">The desk emails your answer and the full offer in the same thread, then waits for their yes before confirming.</p>
+      <button class="btn primary" data-act="res-go" data-action="approve" data-pk="${i.pk}" style="margin-top:14px">Send to ${esc(i.creator.split(' ')[0])}</button>`
+      : `<p class="muted small">The two-hour window has closed, so the desk can't reopen the conversation. If you settled it yourself, use <b>Agreed directly</b>; otherwise <b>Decline</b>.</p>`}
+    </div>
+    <div class="res-pane" data-pane="agreed" hidden>
+      <label class="field">Fee you agreed (₹)<input id="resFeeB" inputmode="numeric" value="${esc(String(fee))}"></label>
+      <label class="check" style="margin-top:10px"><input type="checkbox" id="resNotifyB" checked> Email ${esc(i.creator.split(' ')[0])} our confirmation</label>
+      <p class="muted small" style="margin-top:10px">Marks the invitation <b>Confirmed</b> at this fee; it counts in confirmed creators and committed spend.</p>
+      <button class="btn primary" data-act="res-go" data-action="agreed" data-pk="${i.pk}" style="margin-top:14px">Record as confirmed</button>
+    </div>
+    <div class="res-pane" data-pane="decline" hidden>
+      <label class="check"><input type="checkbox" id="resNotifyC" checked> Send ${esc(i.creator.split(' ')[0])} a polite closing note</label>
+      <p class="muted small" style="margin-top:10px">Marks the invitation <b>Declined</b>.</p>
+      <button class="btn danger" data-act="res-go" data-action="decline" data-pk="${i.pk}" style="margin-top:14px">Decline</button>
+    </div>
+  </section>`;
+}
+function resolvedNote(r) {
+  const what = { approve: `You approved their terms and offered ₹${((r.feePaise || 0) / 100).toLocaleString('en-IN')}; the desk is waiting for their yes.`,
+    agreed: `You recorded a fee agreed directly: ₹${((r.feePaise || 0) / 100).toLocaleString('en-IN')}.`, decline: 'You declined their terms.' }[r.action] || 'Resolved.';
+  return `<div class="conn on"><span class="dot"></span><div><b>Escalation resolved</b><p>${esc(what)} ${fmtT(new Date(r.at).toISOString())}</p></div><span></span></div>`;
+}
+async function resolveGo(b) {
+  const action = b.dataset.action, pk = +b.dataset.pk;
+  const body = action === 'approve' ? { action, wording: $('#resWording')?.value ?? '', fee: $('#resFeeA').value }
+    : action === 'agreed' ? { action, fee: $('#resFeeB').value, notify: $('#resNotifyB').checked }
+    : { action, notify: $('#resNotifyC').checked };
+  if (action === 'decline' && !confirm('Decline this creator? The invitation will be closed.')) return;
+  b.disabled = true;
+  try {
+    const r = await api(`/api/invites/${pk}/resolve`, body);
+    toast({ NEGOTIATING: '<b>Sent.</b> Your answer and the offer are on their way; the desk will handle the reply.', CONFIRMED: '<b>Recorded as confirmed.</b> The dashboard is updated.', DECLINED: '<b>Declined.</b>' }[r.state] || 'Done.');
+    ui.sigs = {}; await refresh(true);
+  } catch (err) { toast(`<b>Not saved</b><br>${esc(err.message)}`); b.disabled = false; }
+}
+
 function threadItem(t) {
   if (t.type === 'state') return `<div class="ev-item state">${st(t.from)} <span aria-hidden="true">→</span> ${st(t.to)} ${t.reason ? esc(reasonText(t.reason)) : ''}</div>`;
   if (t.type === 'outbound') return `<article class="ev-item">
@@ -823,6 +894,13 @@ document.addEventListener('click', async e => {
     try { await api('/api/gmail/disconnect', {}); ui.sigs = {}; await refresh(); } catch (err) { toast(`<b>Could not disconnect</b><br>${esc(err.message)}`); }
     return;
   }
+  if (b.dataset.act === 'res-tab') {
+    const box = b.closest('.resolve');
+    box.querySelectorAll('[data-act="res-tab"]').forEach(x => x.setAttribute('aria-selected', x === b));
+    box.querySelectorAll('.res-pane').forEach(p => { p.hidden = p.dataset.pane !== b.dataset.tab; });
+    return;
+  }
+  if (b.dataset.act === 'res-go') return resolveGo(b);
   if (b.dataset.act === 'delete-campaign') {
     const c = ui.state.campaigns.find(x => x.id === +b.dataset.id);
     if (!c) return;

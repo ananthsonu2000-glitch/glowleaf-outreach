@@ -37,7 +37,7 @@ export async function createApp(cfg: Config, over: Partial<Pick<App, 'db' | 'clo
     ? new GeminiInterpreter({ apiKey: cfg.gemini.apiKey ?? '', model: cfg.gemini.model, fallbacks: cfg.gemini.fallbacks, timeoutMs: cfg.gemini.timeoutMs, maxAttempts: cfg.gemini.maxAttempts })
     : new FixtureInterpreter());
   const engine = new Engine(db, clock, transport, interpreter, {
-    systemFrom: cfg.systemFrom, mailDomain: cfg.mailDomain, timing: cfg.timing,
+    systemFrom: cfg.systemFrom, mailDomain: cfg.mailDomain, timing: cfg.timing, publicUrl: cfg.publicUrl,
   });
   return { cfg, db, clock, transport, interpreter, engine, oauth };
 }

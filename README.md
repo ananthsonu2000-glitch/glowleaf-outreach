@@ -85,6 +85,12 @@ upload (trusted manager) ─► workbook.ts  parse + validate EVERYTHING ─► 
 3. Uncovered exclusivity / ad reuse / payment terms / other material condition → `ESCALATED` + one
    `ESCALATION [<invite_id>]` email (even if the same reply says yes or names a price). Covered terms → the
    approved wording only, restate the whole deal, require fresh clear acceptance.
+   **Resolving an escalation** (the creator's page in the console, linked from the email):
+   *Approve and send* emails the manager's wording and a fee in the same thread, reopens the negotiation and
+   remembers that wording for this creator (so it does not escalate again; their clear yes confirms);
+   *Agreed directly* records a fee the manager settled → `CONFIRMED` (`manager_agreed`);
+   *Decline* → `DECLINED` (`manager_declined`) with an optional polite note. Unresolved escalations hold the
+   summary until the cutoff; the dashboard counts update as soon as one is resolved.
 4. Clear unconditional yes: bare "Yes, agreed" binds to the stored outstanding offer; a clear new commitment
    ("I'll do the stated package for ₹12,000") binds if within [standard, max]; below standard → reaffirm standard.
 5. Request within (standard, max] → offer that exact amount and wait for acceptance (a question never binds).

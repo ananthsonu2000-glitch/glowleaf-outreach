@@ -15,11 +15,13 @@ import * as T from './templates.js';
 
 export const OPEN_STATES = ['AWAITING_REPLY', 'NEGOTIATING'];
 export const TERMINAL = ['CONFIRMED', 'DECLINED', 'NO_RESPONSE', 'ESCALATED'];
-const CREATOR_GUARDED = ['OPENING', 'OFFER', 'CLARIFY', 'REMINDER', 'TIME_ACK', 'DECLINE_CHECK'];
+const CREATOR_GUARDED = ['OPENING', 'OFFER', 'CLARIFY', 'REMINDER', 'TIME_ACK', 'DECLINE_CHECK', 'MANAGER_OFFER'];
 
 export interface EngineOptions {
   systemFrom: string;
   mailDomain: string;
+  /** Public address of the console, for links in manager emails (e.g. https://….vercel.app). */
+  publicUrl?: string | null;
   timing: { remindMin: number; cutoffMin: number; summaryMin: number };
   maxInterpretAttempts?: number;
   maxSendAttempts?: number;
@@ -278,9 +280,9 @@ export class Engine {
       if (!interp) {
         decision = { kind: 'ESCALATE', rule: 'technical: interpretation failed → ESCALATED to manager', reason: 'technical:interpretation_failed', conditions: [] };
       } else {
-        decision = decide({ standardFeePaise: cur.standard_fee_paise, maxFeePaise: cur.max_fee_paise, lastOfferPaise: cur.last_offer_paise, capCounterUsed: !!cur.cap_counter_used, unclearCount: cur.unclear_count,
-          timeAcked: !!cur.time_ack_sent, declineChecked: !!cur.decline_check_sent },
-          interp, JSON.parse(camp.terms_json));
+        decision = decide({ standardFeePaise: cur.standard_fee_paise, maxFeePaise: cur.max_fee_paise, lastOfferPaise: cur.last_offer_paise, lastOfferKind: cur.last_offer_kind,
+          capCounterUsed: !!cur.cap_counter_used, unclearCount: cur.unclear_count, timeAcked: !!cur.time_ack_sent, declineChecked: !!cur.decline_check_sent },
+          interp, { ...JSON.parse(camp.terms_json), byKind: JSON.parse(cur.approved_terms_json || '{}') });
       }
       await this.db.run(`INSERT INTO interpretations(inbound_id, invite_pk, adapter, attempts, raw_json, validated_json, error, rule, decision_json, created_at) VALUES(?,?,?,?,?,?,?,?,?,?)`,
         inb.id, cur.pk, adapter, attempts, raw === null ? null : JSON.stringify(raw), interp ? JSON.stringify(interp) : null, interp ? null : err, decision.rule, JSON.stringify(decision), now);
@@ -289,17 +291,83 @@ export class Engine {
     });
   }
 
+  /** Thread headers for a creator email: reply to their message (latest, or the given one), referencing our opening. */
+  private async threadHdrs(invitePk: number, inboundId?: number) {
+    const opening = (await this.db.get(`SELECT message_id FROM outbound WHERE action_key = ?`, `OPENING:${invitePk}`))?.message_id ?? null;
+    const inMsg = inboundId !== undefined
+      ? (await this.db.get(`SELECT provider_id FROM inbound WHERE id = ?`, inboundId))?.provider_id
+      : (await this.db.get(`SELECT provider_id FROM inbound WHERE invite_pk = ? ORDER BY id DESC LIMIT 1`, invitePk))?.provider_id;
+    const inId = inMsg && inMsg.startsWith('<') ? inMsg : null;
+    return { inReplyTo: inId ?? opening, references: [opening, inId].filter(Boolean).join(' ') || null };
+  }
+
+  private async creatorMailFor(inv: Row, camp: Row, kind: string, body: string, version: number, offerPaise: number | null, rule: string, inboundId?: number, deadline?: number) {
+    return this.queue({ actionKey: `${kind}:${inv.pk}:v${version}`, campaignId: camp.id, invitePk: inv.pk, kind, audience: 'CREATOR', to: inv.creator_email,
+      subject: T.creatorSubject(inv, camp), body, expectedVersion: version, deadline: deadline ?? camp.cutoff_at, offerPaise, rule,
+      ...(await this.threadHdrs(inv.pk, inboundId)) });
+  }
+
+  /**
+   * The manager resolves an escalated invitation from the console:
+   * - approve: send the creator the approved wording (and a fee) in the same thread and reopen the negotiation;
+   *   the creator's clear yes is still required. Only while the campaign's window is open.
+   * - agreed:  the manager settled a fee directly with the creator → CONFIRMED at that fee (optional confirmation email).
+   * - decline: close it DECLINED (optional polite closing email).
+   * The fee is the manager's call (they own the budget), so it is not capped by the roster's max_fee.
+   */
+  async resolveEscalation(invitePk: number, r: { action: 'approve' | 'agreed' | 'decline'; wording?: string; feePaise?: number; notifyCreator?: boolean }):
+    Promise<{ ok: true; state: string } | { ok: false; error: string }> {
+    const now = this.clock.now();
+    const inv = await this.db.get('SELECT * FROM invites WHERE pk = ?', invitePk);
+    if (!inv) return { ok: false, error: 'invitation not found' };
+    if (inv.state !== 'ESCALATED') return { ok: false, error: `This invitation is ${inv.state.toLowerCase().replace('_', ' ')}, not escalated` };
+    const camp = await this.campaign(inv.campaign_id);
+    const esc = JSON.parse(inv.escalation_json || '{}') as { conditions?: { kind: string; evidence: string }[] };
+    const wording = (r.wording ?? '').trim();
+    const fee = r.feePaise === undefined || r.feePaise === null ? null : Math.round(Number(r.feePaise));
+    if (fee !== null && !(Number.isFinite(fee) && fee > 0)) return { ok: false, error: 'Enter a fee greater than zero' };
+    const resolution = (extra: object) => JSON.stringify({ action: r.action, at: now, ...extra });
+    const later = now + 24 * 60 * MIN; // resolution emails may go out after the window
+    const notify = r.notifyCreator !== false;
+
+    if (r.action === 'approve') {
+      if (camp.status !== 'ACTIVE' || now >= camp.cutoff_at) return { ok: false, error: 'The two-hour window has closed. Record a fee you agreed directly, or decline.' };
+      if ((esc.conditions ?? []).length && !wording) return { ok: false, error: 'Write the wording to send the creator about their question' };
+      const offer = fee ?? inv.last_offer_paise ?? inv.standard_fee_paise;
+      const approved = { ...JSON.parse(inv.approved_terms_json || '{}'), ...(wording ? Object.fromEntries((esc.conditions ?? []).map(c => [c.kind, wording])) : {}) };
+      await this.db.tx(async () => {
+        const v = await this.transition(inv, { state: 'NEGOTIATING', terminal_reason: null, closed_at: null, last_offer_paise: offer, last_offer_kind: 'MANAGER',
+          approved_terms_json: JSON.stringify(approved), resolution_json: resolution({ wording, feePaise: offer }) });
+        await this.creatorMailFor(inv, camp, 'MANAGER_OFFER', T.managerOffer(inv, camp, offer, wording || null), v, offer, 'manager approved → offer sent; creator\'s clear yes still required');
+        await this.db.event(now, 'escalation_resolved', { action: 'approve', feePaise: offer, wording }, camp.id, inv.pk);
+      });
+      return { ok: true, state: 'NEGOTIATING' };
+    }
+    if (r.action === 'agreed') {
+      if (fee === null) return { ok: false, error: 'Enter the fee you agreed with the creator' };
+      await this.db.tx(async () => {
+        const v = await this.transition(inv, { state: 'CONFIRMED', agreed_fee_paise: fee, terminal_reason: 'manager_agreed',
+          consent_evidence: 'Agreed directly with the manager', resolution_json: resolution({ feePaise: fee, notified: notify }) });
+        if (notify) await this.creatorMailFor(inv, camp, 'CONFIRMATION', T.confirmation(inv, camp, fee), v, fee, 'manager agreed the fee directly → CONFIRMED', undefined, later);
+        await this.db.event(now, 'escalation_resolved', { action: 'agreed', feePaise: fee }, camp.id, inv.pk);
+      });
+      return { ok: true, state: 'CONFIRMED' };
+    }
+    if (r.action === 'decline') {
+      await this.db.tx(async () => {
+        const v = await this.transition(inv, { state: 'DECLINED', terminal_reason: 'manager_declined', resolution_json: resolution({ notified: notify }) });
+        if (notify) await this.creatorMailFor(inv, camp, 'MANAGER_DECLINE', T.managerDecline(inv, camp), v, null, 'manager declined the creator\'s terms → DECLINED', undefined, later);
+        await this.db.event(now, 'escalation_resolved', { action: 'decline' }, camp.id, inv.pk);
+      });
+      return { ok: true, state: 'DECLINED' };
+    }
+    return { ok: false, error: 'unknown action' };
+  }
+
   private async apply(inv: Row, camp: Row, inb: Row, fresh: string, d: Decision, techError: string | null) {
     const now = this.clock.now();
-    const threadHdrs = async () => {
-      const opening = (await this.db.get(`SELECT message_id FROM outbound WHERE action_key = ?`, `OPENING:${inv.pk}`))?.message_id ?? null;
-      const inMsg = (await this.db.get(`SELECT provider_id FROM inbound WHERE id = ?`, inb.id))?.provider_id;
-      const inId = inMsg && inMsg.startsWith('<') ? inMsg : null;
-      return { inReplyTo: inId ?? opening, references: [opening, inId].filter(Boolean).join(' ') || null };
-    };
-    const creatorMail = async (kind: string, body: string, version: number, offerPaise: number | null, rule: string) =>
-      this.queue({ actionKey: `${kind}:${inv.pk}:v${version}`, campaignId: camp.id, invitePk: inv.pk, kind, audience: 'CREATOR', to: inv.creator_email,
-        subject: T.creatorSubject(inv, camp), body, expectedVersion: version, deadline: camp.cutoff_at, offerPaise, rule, ...(await threadHdrs()) });
+    const creatorMail = (kind: string, body: string, version: number, offerPaise: number | null, rule: string) =>
+      this.creatorMailFor(inv, camp, kind, body, version, offerPaise, rule, inb.id);
 
     await this.db.event(now, 'decision', { rule: d.rule, kind: d.kind, inboundId: inb.id }, camp.id, inv.pk);
     switch (d.kind) {
@@ -330,15 +398,16 @@ export class Engine {
       case 'WAIT':
         return; // already acknowledged; the decision is recorded and we wait for their answer
       case 'ESCALATE': {
-        await this.transition(inv, { state: 'ESCALATED', terminal_reason: d.reason });
+        const ev = await this.transition(inv, { state: 'ESCALATED', terminal_reason: d.reason, escalation_json: JSON.stringify({ reason: d.reason, conditions: d.conditions, at: now }) });
         const tech = d.reason.startsWith('technical');
         const decision = tech
           ? 'The system could not interpret this reply (technical failure). Please read it and respond to the creator yourself. This is NOT a creator refusal or acceptance.'
           : `The creator raised terms the brief does not cover: ${d.conditions.map(c => c.kind).join(', ')}. Decide whether Glowleaf accepts, and on what terms.`;
         const detail = tech ? [`Technical error: ${techError ?? 'unknown'}`] : d.conditions.map(c => `${c.kind}: "${c.evidence}"`);
-        await this.queue({ actionKey: `ESCALATION:${inv.pk}`, campaignId: camp.id, invitePk: inv.pk, kind: 'ESCALATION', audience: 'MANAGER', to: camp.report_email ?? camp.manager_email,
+        await this.queue({ actionKey: `ESCALATION:${inv.pk}:v${ev}`, campaignId: camp.id, invitePk: inv.pk, kind: 'ESCALATION', audience: 'MANAGER', to: camp.report_email ?? camp.manager_email,
           subject: T.ESCALATION_SUBJECT(inv.invite_id), body: T.escalation({ inviteId: inv.invite_id, campaign: camp.name, creatorName: inv.creator_name, creatorEmail: inv.creator_email,
-            creatorWords: fresh, lastOfferPaise: inv.last_offer_paise, decision, detail }), deadline: camp.summary_due_at + 6 * 60 * MIN, rule: d.rule });
+            creatorWords: fresh, lastOfferPaise: inv.last_offer_paise, decision, detail,
+            resolveUrl: this.opts.publicUrl ? `${this.opts.publicUrl}/#/invite/${inv.pk}` : null }), deadline: camp.summary_due_at + 6 * 60 * MIN, rule: d.rule });
         return;
       }
       case 'OFFER': {
@@ -449,7 +518,9 @@ export class Engine {
     const now = this.clock.now();
     for (const camp of await this.db.all(`SELECT * FROM campaigns WHERE status = 'ACTIVE'`)) {
       await this.db.tx(async () => {
-        const open = (await this.db.get(`SELECT COUNT(*) AS n FROM invites WHERE campaign_id = ? AND state NOT IN ('CONFIRMED','DECLINED','NO_RESPONSE','ESCALATED')`, camp.id))!.n;
+        // Unresolved escalations hold the summary until the cutoff, so it can carry the manager's decision.
+        const open = (await this.db.get(`SELECT COUNT(*) AS n FROM invites WHERE campaign_id = ? AND (state IN ('AWAITING_REPLY','NEGOTIATING') OR (state = 'ESCALATED' AND ? < ?))`,
+          camp.id, now, camp.cutoff_at))!.n;
         if (open > 0) return;
         const rows = await this.db.all(`SELECT invite_id, state, agreed_fee_paise, creator_name, creator_email, deliverables, post_deadline, standard_fee_paise, last_offer_paise, terminal_reason
           FROM invites WHERE campaign_id = ? ORDER BY row_order`, camp.id) as any[];
@@ -487,6 +558,7 @@ export class Engine {
     if (o.kind === 'CONFIRMATION' && inv.state !== 'CONFIRMED') return `invite is ${inv.state}, not CONFIRMED`;
     if (o.kind === 'POLITE_REFUSAL' && !(inv.state === 'DECLINED' && inv.terminal_reason === 'above_cap_after_counter')) return 'refusal no longer matches invite state';
     if (o.kind === 'DECLINE_THANKS' && !(inv.state === 'DECLINED' && inv.terminal_reason === 'creator_declined')) return 'thank-you no longer matches invite state';
+    if (o.kind === 'MANAGER_DECLINE' && !(inv.state === 'DECLINED' && inv.terminal_reason === 'manager_declined')) return 'decline no longer matches invite state';
     if (o.kind === 'ESCALATION' && inv.state !== 'ESCALATED') return 'invite not escalated';
     return null;
   }

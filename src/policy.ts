@@ -1,11 +1,17 @@
 // The negotiation policy, in code, in priority order. Pure function: no I/O, no model calls.
 import type { Interpretation, ConditionKind } from './interpret/validate.js';
 
-export interface ApprovedTerms { exclusivity?: string; ad_reuse?: string; payment_terms?: string; other?: string }
+export interface ApprovedTerms {
+  exclusivity?: string; ad_reuse?: string; payment_terms?: string; other?: string;
+  /** Wording the manager approved for one creator when resolving an escalation, by condition kind. */
+  byKind?: Partial<Record<ConditionKind, string>>;
+}
 
 export interface InviteSnapshot {
   standardFeePaise: number; maxFeePaise: number;
   lastOfferPaise: number | null;
+  /** How the last offer was made; 'TERMS' / 'MANAGER' offers already carried the approved wording. */
+  lastOfferKind?: string | null;
   capCounterUsed: boolean;
   unclearCount: number;
   /** We already acknowledged a "need some time" reply. */
@@ -25,11 +31,13 @@ export type Decision =
   | { kind: 'OFFER'; rule: string; offerPaise: number; offerKind: 'REQUESTED' | 'CAP' | 'STANDARD_REAFFIRM' | 'TERMS'; termsWording?: { kind: ConditionKind; text: string }[] }
   | { kind: 'CLARIFY'; rule: string; about: 'fee' | 'general' };
 
-const TERM_KEY: Partial<Record<ConditionKind, keyof ApprovedTerms>> = {
+const TERM_KEY: Partial<Record<ConditionKind, 'exclusivity' | 'ad_reuse' | 'payment_terms'>> = {
   EXCLUSIVITY: 'exclusivity', AD_REUSE: 'ad_reuse', PAYMENT_TERMS: 'payment_terms',
 };
 
 export function coveredWording(kind: ConditionKind, terms: ApprovedTerms): string | null {
+  const own = terms.byKind?.[kind];
+  if (own && own.trim()) return own.trim();
   const k = TERM_KEY[kind];
   const v = k ? terms[k] : undefined;
   return v && v.trim() ? v.trim() : null;
@@ -56,6 +64,9 @@ export function decide(inv: InviteSnapshot, x: Interpretation, terms: ApprovedTe
     // All covered: answer with the approved wording only, restate the whole deal, require fresh clear acceptance.
     const wording = dedupe(x.conditions.map(c => ({ kind: c.kind, text: coveredWording(c.kind, terms)! })));
     const rest = commercial(inv, { ...x, conditions: [] });
+    // Our last offer already set out this approved wording, and this is a clear yes to a permitted fee: confirm.
+    if (rest.kind === 'CONFIRM' && (inv.lastOfferKind === 'TERMS' || inv.lastOfferKind === 'MANAGER'))
+      return { ...rest, rule: 'R3c clear yes after the approved wording was sent → CONFIRMED' };
     if (rest.kind === 'DECLINE' || rest.kind === 'OFFER' && rest.offerKind === 'CAP') return rest.kind === 'OFFER' ? { ...rest, termsWording: wording } : rest;
     const offerPaise = rest.kind === 'CONFIRM' ? rest.feePaise : rest.kind === 'OFFER' ? rest.offerPaise : inv.lastOfferPaise ?? inv.standardFeePaise;
     return { kind: 'OFFER', rule: 'R3b covered terms → approved wording + restate deal, await clear acceptance', offerPaise, offerKind: 'TERMS', termsWording: wording };

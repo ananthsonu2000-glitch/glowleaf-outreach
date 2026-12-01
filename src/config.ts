@@ -20,6 +20,8 @@ export interface Config {
   databaseUrl?: string;
   /** Shared secret for the scheduled worker endpoint (/api/cron). Vercel Cron sends it as a Bearer token. */
   cronSecret?: string;
+  /** Public address of the console (links in manager emails). */
+  publicUrl: string;
   mailMode: 'local' | 'real' | 'gmail';
   google: { clientId?: string; clientSecret?: string; redirectUri: string };
   aiMode: 'fixture' | 'gemini';
@@ -45,6 +47,7 @@ export function readConfig(env = process.env): Config {
     dbPath: env.DB_PATH ?? 'data/pglite',
     databaseUrl: env.DATABASE_URL || env.POSTGRES_URL || undefined,
     cronSecret: env.CRON_SECRET || undefined,
+    publicUrl: publicBase,
     mailMode: env.MAIL_MODE === 'real' ? 'real' : env.MAIL_MODE === 'gmail' ? 'gmail' : 'local',
     google: {
       clientId: env.GOOGLE_CLIENT_ID || undefined,
