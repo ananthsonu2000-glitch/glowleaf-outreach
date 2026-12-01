@@ -33,6 +33,7 @@ export class RealMailTransport implements MailTransport {
 
   /** In Gmail mode nothing is sent or read until an account is connected. */
   ready() { return this.oauth ? this.oauth.connected : true; }
+  async refresh() { await this.oauth?.load(); }
 
   /** The address mail is sent from. Gmail rewrites any other From address, so we use the connected account. */
   get sender(): string | null { return this.oauth ? this.oauth.account : this.cfg.smtp.user ?? null; }
@@ -98,6 +99,8 @@ export class RealMailTransport implements MailTransport {
       secure: this.oauth ? true : this.cfg.imap.secure,
       auth: 'accessToken' in a ? { user: a.user, accessToken: a.accessToken } : { user: this.cfg.imap.user!, pass: this.cfg.imap.pass! },
       logger: false,
+      // Fail fast: a stalled connection must not hold the worker (imapflow's default idle timeout is 5 minutes).
+      connectionTimeout: 15_000, greetingTimeout: 15_000, socketTimeout: 30_000,
     });
     await c.connect();
     return c;
@@ -119,12 +122,25 @@ export class RealMailTransport implements MailTransport {
   async fetchInbound(): Promise<IncomingMail[]> {
     if (!this.ready()) return [];
     const domain = this.cfg.mailDomain;
-    const query = { seen: false, or: [{ header: { 'in-reply-to': domain } }, { header: { references: domain } }, { subject: 'Glowleaf collaboration' }] };
     const self = (this.sender ?? '').toLowerCase();
     return this.withImap(this.cfg.imap.mailbox, async c => {
       const out: IncomingMail[] = [];
       const uidValidity = String((c.mailbox as any)?.uidValidity ?? '0');
-      for await (const msg of c.fetch(query as any, { source: true, uid: true, internalDate: true })) {
+      // Gmail's IMAP header search is slow (10+ s). On Gmail, ask its own index for recent unread mail, then keep
+      // only replies threaded to our Message-IDs or carrying our subject, judged from the envelope alone.
+      let uids: number[];
+      if (this.oauth) {
+        const recent = (await c.search({ gmraw: 'is:unread newer_than:2d' } as any, { uid: true })) || [];
+        uids = [];
+        if (recent.length) for await (const m of c.fetch(recent.join(','), { envelope: true, uid: true }, { uid: true })) {
+          const irt = m.envelope?.inReplyTo ?? '';
+          if (irt.includes(`@${domain}>`) || /Glowleaf collaboration/i.test(m.envelope?.subject ?? '')) uids.push(m.uid);
+        }
+      } else {
+        uids = (await c.search({ seen: false, or: [{ header: { 'in-reply-to': domain } }, { header: { references: domain } }, { subject: 'Glowleaf collaboration' }] } as any, { uid: true })) || [];
+      }
+      if (!uids.length) return out;
+      for await (const msg of c.fetch(uids.join(','), { source: true, uid: true, internalDate: true }, { uid: true })) {
         if (!msg.source) continue;
         const p = await simpleParser(msg.source);
         const from = (p.from?.value?.[0]?.address ?? '').toLowerCase();

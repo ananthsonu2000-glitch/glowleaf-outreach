@@ -4,8 +4,8 @@ import { loadDotEnv, readConfig } from './config.js';
 
 loadDotEnv();
 const cfg = readConfig();
-const app = createApp(cfg);
-console.log(`[worker] mail=${app.transport.label} ai=${app.interpreter.label} clock=${app.clock.mode} db=${cfg.dbPath}`);
+const app = await createApp(cfg);
+console.log(`[worker] mail=${app.transport.label} ai=${app.interpreter.label} clock=${app.clock.mode} db=${cfg.databaseUrl ? 'DATABASE_URL' : cfg.dbPath}`);
 const loop = async () => {
   try { await app.engine.tick(); } catch (e) { console.error('[worker]', e); }
   setTimeout(loop, cfg.workerIntervalMs);

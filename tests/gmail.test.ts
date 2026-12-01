@@ -1,7 +1,6 @@
 // Google OAuth + Gmail gating. All Google endpoints are mocked; nothing here talks to Google or sends mail.
 import { describe, it, expect } from 'vitest';
 import type { AddressInfo } from 'node:net';
-import { Db } from '../src/db.js';
 import { GoogleOAuth, NotConnectedError } from '../src/mail/googleAuth.js';
 import { LocalMailbox } from '../src/mail/local.js';
 import { RealMailTransport } from '../src/mail/real.js';
@@ -9,7 +8,7 @@ import { readConfig } from '../src/config.js';
 import { createServer } from '../src/server.js';
 import { stateView } from '../src/views.js';
 import { buildWorkbook, officialSpec } from '../src/samples.js';
-import { Harness, MANAGER } from './harness.js';
+import { Harness, MANAGER, freshDb } from './harness.js';
 
 const OPTS = { clientId: 'cid.apps.googleusercontent.com', clientSecret: 'shh-secret', redirectUri: 'http://localhost:3000/auth/google/callback' };
 
@@ -38,9 +37,9 @@ function mockGoogle(o: { scope?: string; refresh?: string | null; email?: string
 const stateOf = (url: string) => new URL(url).searchParams.get('state')!;
 
 describe('Google OAuth (mocked Google)', () => {
-  it('builds a consent URL for offline Gmail access with a single-use state', () => {
-    const oa = new GoogleOAuth(new Db(':memory:'), { ...OPTS, fetch: mockGoogle().f });
-    const u = new URL(oa.authUrl());
+  it('builds a consent URL for offline Gmail access with a single-use state', async () => {
+    const oa = new GoogleOAuth(await freshDb(), { ...OPTS, fetch: mockGoogle().f });
+    const u = new URL((await oa.authUrl()));
     expect(u.origin + u.pathname).toBe('https://accounts.google.com/o/oauth2/v2/auth');
     expect(u.searchParams.get('scope')).toBe('https://mail.google.com/ openid email');
     expect(u.searchParams.get('access_type')).toBe('offline');
@@ -50,14 +49,14 @@ describe('Google OAuth (mocked Google)', () => {
   });
 
   it('connects: exchanges the code, stores the refresh token server-side, reuses and refreshes access tokens', async () => {
-    const db = new Db(':memory:');
+    const db = await freshDb();
     const g = mockGoogle();
     const oa = new GoogleOAuth(db, { ...OPTS, fetch: g.f });
-    const state = stateOf(oa.authUrl());
+    const state = stateOf((await oa.authUrl()));
     const acct = await oa.handleCallback(new URLSearchParams({ code: 'c1', state }));
     expect(acct).toBe('outreach@gmail.com');
     expect(oa.connected).toBe(true);
-    expect(db.getSetting('gmail.refresh_token')).toBe('rt-1');
+    expect(await db.getSetting('gmail.refresh_token')).toBe('rt-1');
     expect(await oa.accessToken()).toBe('at-1'); // cached from the exchange
     (oa as any).access.expiresAt = 0;          // force expiry
     expect(await oa.accessToken()).toBe('at-2');
@@ -68,37 +67,37 @@ describe('Google OAuth (mocked Google)', () => {
   });
 
   it('rejects an unknown state, a missing Gmail scope and a missing refresh token without storing anything', async () => {
-    const db = new Db(':memory:');
+    const db = await freshDb();
     const oa1 = new GoogleOAuth(db, { ...OPTS, fetch: mockGoogle().f });
     await expect(oa1.handleCallback(new URLSearchParams({ code: 'c', state: 'forged' }))).rejects.toThrow();
     const oa2 = new GoogleOAuth(db, { ...OPTS, fetch: mockGoogle({ scope: 'openid email' }).f });
-    await expect(oa2.handleCallback(new URLSearchParams({ code: 'c', state: stateOf(oa2.authUrl()) }))).rejects.toThrow(/Gmail permission/);
+    await expect(oa2.handleCallback(new URLSearchParams({ code: 'c', state: stateOf((await oa2.authUrl())) }))).rejects.toThrow(/Gmail permission/);
     const oa3 = new GoogleOAuth(db, { ...OPTS, fetch: mockGoogle({ refresh: null }).f });
-    await expect(oa3.handleCallback(new URLSearchParams({ code: 'c', state: stateOf(oa3.authUrl()) }))).rejects.toThrow(/refresh token/);
+    await expect(oa3.handleCallback(new URLSearchParams({ code: 'c', state: stateOf((await oa3.authUrl())) }))).rejects.toThrow(/refresh token/);
     const oa4 = new GoogleOAuth(db, { ...OPTS, fetch: mockGoogle().f });
-    await expect(oa4.handleCallback(new URLSearchParams({ error: 'access_denied', state: stateOf(oa4.authUrl()) }))).rejects.toThrow(/access_denied/);
-    expect(db.getSetting('gmail.refresh_token')).toBeUndefined();
+    await expect(oa4.handleCallback(new URLSearchParams({ error: 'access_denied', state: stateOf((await oa4.authUrl())) }))).rejects.toThrow(/access_denied/);
+    expect(await db.getSetting('gmail.refresh_token')).toBeUndefined();
   });
 
   it('a revoked or expired grant disconnects cleanly; disconnect revokes the token at Google', async () => {
-    const db = new Db(':memory:');
+    const db = await freshDb();
     const g = mockGoogle({ refreshFails: 'invalid_grant' });
     const oa = new GoogleOAuth(db, { ...OPTS, fetch: g.f });
-    await oa.handleCallback(new URLSearchParams({ code: 'c', state: stateOf(oa.authUrl()) }));
+    await oa.handleCallback(new URLSearchParams({ code: 'c', state: stateOf((await oa.authUrl())) }));
     (oa as any).access = null;
     await expect(oa.accessToken()).rejects.toBeInstanceOf(NotConnectedError);
     expect(oa.connected).toBe(false);
 
     const g2 = mockGoogle();
     const ob = new GoogleOAuth(db, { ...OPTS, fetch: g2.f });
-    await ob.handleCallback(new URLSearchParams({ code: 'c', state: stateOf(ob.authUrl()) }));
+    await ob.handleCallback(new URLSearchParams({ code: 'c', state: stateOf((await ob.authUrl())) }));
     await ob.disconnect();
     expect(ob.connected).toBe(false);
     expect(g2.calls.some(c => c.url.startsWith('https://oauth2.googleapis.com/revoke?token=rt-1'))).toBe(true);
   });
 
-  it('the live Gmail transport cannot be constructed under tests', () => {
-    const db = new Db(':memory:');
+  it('the live Gmail transport cannot be constructed under tests', async () => {
+    const db = await freshDb();
     const cfg = { ...readConfig({ MAIL_MODE: 'gmail', GOOGLE_CLIENT_ID: 'x', GOOGLE_CLIENT_SECRET: 'y' }), dbPath: ':memory:' };
     expect(() => new RealMailTransport(cfg, new GoogleOAuth(db, OPTS))).toThrow(/Refusing/);
   });
@@ -109,22 +108,22 @@ class GatedMailbox extends LocalMailbox { up = false; ready() { return this.up; 
 
 describe('Nothing is sent or read until Gmail is connected', () => {
   it('engine: queued opening emails wait while the mailbox is not ready, then go out once it is', async () => {
-    const h = new Harness();
+    const h = await Harness.create();
     const gated = new GatedMailbox(h.db, h.clock);
     (h.engine as any).transport = gated;
     h.mail = gated;
     await h.upload();
-    expect(h.sent()).toHaveLength(0);
-    expect(h.outbound('OPENING')[0].status).toBe('QUEUED');
-    expect(h.outbound('OPENING')[0].attempts ?? 0).toBe(0); // not burned as failed attempts
+    expect((await h.sent())).toHaveLength(0);
+    expect((await h.outbound('OPENING'))[0].status).toBe('QUEUED');
+    expect((await h.outbound('OPENING'))[0].attempts ?? 0).toBe(0); // not burned as failed attempts
     gated.up = true;
     await h.tick();
-    expect(h.outbound('OPENING')[0].status).toBe('SENT');
-    expect(h.sent()).toHaveLength(1);
+    expect((await h.outbound('OPENING'))[0].status).toBe('SENT');
+    expect((await h.sent())).toHaveLength(1);
   });
 
   it('HTTP: uploads are refused until connected, sign-in redirects to Google, and no token reaches the browser', async () => {
-    const h = new Harness();
+    const h = await Harness.create();
     const gated = new GatedMailbox(h.db, h.clock);
     (h.engine as any).transport = gated;
     h.app.transport = gated;
@@ -136,7 +135,7 @@ describe('Nothing is sent or read until Gmail is connected', () => {
     try {
       const up = await fetch(base + '/api/upload', { method: 'POST', body: JSON.stringify({ fileBase64: (await buildWorkbook(officialSpec())).toString('base64'), uploaderEmail: MANAGER }) });
       expect(up.status).toBe(409);
-      expect(h.db.all('SELECT * FROM uploads')).toHaveLength(0);
+      expect((await h.db.all('SELECT * FROM uploads'))).toHaveLength(0);
 
       const start = await fetch(base + '/auth/google', { redirect: 'manual' });
       expect(start.status).toBe(302);

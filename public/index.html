@@ -777,6 +777,9 @@ document.addEventListener('keydown', e => {
 
 go(true);
 setInterval(() => { if (!document.hidden) refresh(); }, 2000);
+// On serverless hosting there is no always-on worker: while the console is open it asks for a pass every 15 s
+// (the scheduled /api/cron call covers the rest). Locally the server runs its own worker loop.
+setInterval(() => { if (!document.hidden && ui.state?.modes?.worker === 'on-request') api('/api/tick', {}).catch(() => {}); }, 15000);
 </script>
 </body>
 </html>

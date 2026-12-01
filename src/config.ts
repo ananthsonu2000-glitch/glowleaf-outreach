@@ -14,7 +14,12 @@ export function loadDotEnv(file = path.resolve('.env')) {
 
 export interface Config {
   port: number;
+  /** Local in-process Postgres folder (used when no DATABASE_URL), or ':memory:'. */
   dbPath: string;
+  /** Postgres connection string (Neon on Vercel). */
+  databaseUrl?: string;
+  /** Shared secret for the scheduled worker endpoint (/api/cron). Vercel Cron sends it as a Bearer token. */
+  cronSecret?: string;
   mailMode: 'local' | 'real' | 'gmail';
   google: { clientId?: string; clientSecret?: string; redirectUri: string };
   aiMode: 'fixture' | 'gemini';
@@ -32,14 +37,19 @@ export interface Config {
 export function readConfig(env = process.env): Config {
   const list = (s?: string) => (s ?? '').split(',').map(x => x.trim().toLowerCase()).filter(Boolean);
   const operator = (env.OPERATOR_EMAIL ?? 'manager@example.com').trim().toLowerCase();
+  // On Vercel the public address is known; locally it is localhost.
+  const publicBase = env.PUBLIC_URL?.replace(/\/$/, '')
+    || (env.VERCEL_PROJECT_PRODUCTION_URL ? `https://${env.VERCEL_PROJECT_PRODUCTION_URL}` : `http://localhost:${Number(env.PORT ?? 3000)}`);
   return {
     port: Number(env.PORT ?? 3000),
-    dbPath: env.DB_PATH ?? 'data/glowleaf.db',
+    dbPath: env.DB_PATH ?? 'data/pglite',
+    databaseUrl: env.DATABASE_URL || env.POSTGRES_URL || undefined,
+    cronSecret: env.CRON_SECRET || undefined,
     mailMode: env.MAIL_MODE === 'real' ? 'real' : env.MAIL_MODE === 'gmail' ? 'gmail' : 'local',
     google: {
       clientId: env.GOOGLE_CLIENT_ID || undefined,
       clientSecret: env.GOOGLE_CLIENT_SECRET || undefined,
-      redirectUri: env.GOOGLE_REDIRECT_URI || `http://localhost:${Number(env.PORT ?? 3000)}/auth/google/callback`,
+      redirectUri: env.GOOGLE_REDIRECT_URI || `${publicBase}/auth/google/callback`,
     },
     aiMode: env.AI_MODE === 'gemini' ? 'gemini' : 'fixture',
     clockMode: env.CLOCK_MODE === 'simulated' ? 'simulated' : 'system', // live clock by default

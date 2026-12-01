@@ -26,4 +26,6 @@ export interface MailTransport {
   ack?(providerIds: string[]): Promise<void>;
   /** False while the transport cannot send or read (e.g. Gmail not connected yet). Queued mail waits; nothing fails. */
   ready?(): boolean;
+  /** Re-read stored connection state (e.g. the Gmail sign-in), which another server instance may have changed. */
+  refresh?(): Promise<void>;
 }

@@ -3,8 +3,8 @@
   "configurations": [
     {
       "name": "glowleaf",
-      "runtimeExecutable": "npm",
-      "runtimeArgs": ["start"],
+      "runtimeExecutable": "node",
+      "runtimeArgs": ["--import", "tsx", "src/server.ts"],
       "port": 3000
     }
   ]

@@ -7,7 +7,7 @@ import { buildWorkbook, officialSpec } from '../src/samples.js';
 
 describe('HTTP API: upload → worker → composer → summary', () => {
   it('drives the official sample through the real server routes', async () => {
-    const h = new Harness();
+    const h = await Harness.create();
     const srv = createServer(h.app).listen(0, '127.0.0.1');
     await new Promise(r => srv.once('listening', r));
     const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;

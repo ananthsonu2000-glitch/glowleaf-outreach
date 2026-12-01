@@ -14,13 +14,19 @@ import type { Interpreter } from './interpret/schema.js';
 
 export interface App { cfg: Config; db: Db; clock: Clock; transport: MailTransport; interpreter: Interpreter; engine: Engine; oauth?: GoogleOAuth }
 
+/** Where the database lives: DATABASE_URL (Neon/Postgres) when set, else a local in-process Postgres folder. */
+export function dbTarget(cfg: Config) {
+  if (cfg.databaseUrl) return cfg.databaseUrl;
+  if (cfg.dbPath !== ':memory:') fs.mkdirSync(path.resolve(cfg.dbPath), { recursive: true });
+  return cfg.dbPath;
+}
+
 /** Wire adapters. Mail, AI and clock are independently selectable (e.g. real Gemini against the local mailbox). */
-export function createApp(cfg: Config, over: Partial<Pick<App, 'db' | 'clock' | 'transport' | 'interpreter' | 'oauth'>> = {}): App {
-  if (!over.db && cfg.dbPath !== ':memory:') fs.mkdirSync(path.dirname(path.resolve(cfg.dbPath)), { recursive: true });
-  const db = over.db ?? new Db(cfg.dbPath);
-  const clock = over.clock ?? (cfg.clockMode === 'simulated' ? new SimClock(db) : new SystemClock());
+export async function createApp(cfg: Config, over: Partial<Pick<App, 'db' | 'clock' | 'transport' | 'interpreter' | 'oauth'>> = {}): Promise<App> {
+  const db = over.db ?? await Db.open(dbTarget(cfg));
+  const clock = over.clock ?? (cfg.clockMode === 'simulated' ? await SimClock.load(db) : new SystemClock());
   const oauth = over.oauth ?? (cfg.mailMode === 'gmail'
-    ? new GoogleOAuth(db, { clientId: cfg.google.clientId ?? '', clientSecret: cfg.google.clientSecret ?? '', redirectUri: cfg.google.redirectUri })
+    ? await new GoogleOAuth(db, { clientId: cfg.google.clientId ?? '', clientSecret: cfg.google.clientSecret ?? '', redirectUri: cfg.google.redirectUri }).load()
     : undefined);
   const transport = over.transport ?? (cfg.mailMode === 'gmail' ? new RealMailTransport(cfg, oauth)
     : cfg.mailMode === 'real' ? new RealMailTransport(cfg) : new LocalMailbox(db, clock));

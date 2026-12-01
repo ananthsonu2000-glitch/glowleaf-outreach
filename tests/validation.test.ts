@@ -7,15 +7,15 @@ const creatorSends = (h: Harness) => h.db.all(`SELECT * FROM local_mail WHERE di
 const diagnostics = (h: Harness) => h.db.all(`SELECT * FROM local_mail WHERE direction='OUT' AND to_addr = ?`, MANAGER);
 
 async function expectInvalid(spec: Parameters<typeof buildWorkbook>[0], match: RegExp[]) {
-  const h = new Harness();
+  const h = await Harness.create();
   const r = await h.upload(spec);
   expect(r.status).toBe('invalid');
-  expect(creatorSends(h)).toHaveLength(0);
-  const d = diagnostics(h);
+  expect((await creatorSends(h))).toHaveLength(0);
+  const d = (await diagnostics(h));
   expect(d).toHaveLength(1);
   expect(d[0].subject).toMatch(/Roster rejected - nothing was sent to creators$/);
   for (const m of match) expect(d[0].body).toMatch(m);
-  expect(h.db.all('SELECT * FROM invites')).toHaveLength(0);
+  expect((await h.db.all('SELECT * FROM invites'))).toHaveLength(0);
   return { h, d: d[0], r };
 }
 
