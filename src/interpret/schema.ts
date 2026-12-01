@@ -35,6 +35,8 @@ export const ExtractionSchema = z.object({
   fee_ambiguous: z.boolean(),
   opt_out: z.object({ present: z.boolean(), evidence }),
   decline: z.object({ present: z.boolean(), unconditional: z.boolean(), evidence }),
+  // "I'm interested but need some time to think it over / check my schedule; I'll get back to you."
+  needs_time: z.object({ present: z.boolean(), evidence }).default({ present: false, evidence: null }),
   uncertain: z.boolean(),
 });
 export type Extraction = z.infer<typeof ExtractionSchema>;
@@ -64,6 +66,7 @@ export const EMPTY: Extraction = {
   material_conditions: [], fee_ambiguous: false,
   opt_out: { present: false, evidence: null },
   decline: { present: false, unconditional: false, evidence: null },
+  needs_time: { present: false, evidence: null },
   uncertain: true,
 };
 
@@ -80,7 +83,8 @@ export const GEMINI_RESPONSE_SCHEMA = S('OBJECT', {
     fee_ambiguous: S('BOOLEAN'),
     opt_out: S('OBJECT', { properties: { present: S('BOOLEAN'), evidence: NS }, required: ['present', 'evidence'] }),
     decline: S('OBJECT', { properties: { present: S('BOOLEAN'), unconditional: S('BOOLEAN'), evidence: NS }, required: ['present', 'unconditional', 'evidence'] }),
+    needs_time: S('OBJECT', { properties: { present: S('BOOLEAN'), evidence: NS }, required: ['present', 'evidence'] }),
     uncertain: S('BOOLEAN'),
   },
-  required: ['intents', 'assent', 'requested_amount', 'amounts_mentioned', 'material_conditions', 'fee_ambiguous', 'opt_out', 'decline', 'uncertain'],
+  required: ['intents', 'assent', 'requested_amount', 'amounts_mentioned', 'material_conditions', 'fee_ambiguous', 'opt_out', 'decline', 'needs_time', 'uncertain'],
 });

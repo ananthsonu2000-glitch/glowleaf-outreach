@@ -80,7 +80,8 @@ upload (trusted manager) ─► workbook.ts  parse + validate EVERYTHING ─► 
 
 1. Stop/unsubscribe → global suppression by address, cancel queued contact everywhere, close active invites
    `DECLINED` (`opt_out`), no acknowledgement. Honoured even after closure or without an invite match.
-2. Unconditional refusal → `DECLINED`.
+2. Unconditional refusal → one courteous check-in ("is it the fee or the timing?") and the invitation stays open;
+   a second no → `DECLINED` with a thank-you; no answer → `DECLINED` (`creator_declined`) at the cutoff.
 3. Uncovered exclusivity / ad reuse / payment terms / other material condition → `ESCALATED` + one
    `ESCALATION [<invite_id>]` email (even if the same reply says yes or names a price). Covered terms → the
    approved wording only, restate the whole deal, require fresh clear acceptance.
@@ -88,7 +89,9 @@ upload (trusted manager) ─► workbook.ts  parse + validate EVERYTHING ─► 
    ("I'll do the stated package for ₹12,000") binds if within [standard, max]; below standard → reaffirm standard.
 5. Request within (standard, max] → offer that exact amount and wait for acceptance (a question never binds).
 6. First demand above max → counter once at max; insisting above max after that → polite refusal, `DECLINED`.
-7. Unclear → one focused clarification; a second unclear reply → `DECLINED` (`unclear_after_clarification`).
+7. Needs time ("let me check my schedule and get back to you") → acknowledged once, asked roughly when they expect
+   to decide, told how long the offer stays open; not counted as unclear. Saying it again sends nothing more.
+8. Unclear → one focused clarification; a second unclear reply → `DECLINED` (`unclear_after_clarification`).
 
 ### Durability and exactly-once limits
 

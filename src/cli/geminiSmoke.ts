@@ -24,7 +24,12 @@ const cases = [
   'My rate for brands is normally 20k, but I love the product so I can do 12k for you.',
   'Last month a brand paid me 25,000 for a reel. For this one I would want 13,500.',
   'Maybe 12k, maybe 15k, I am not sure yet.',
+  // Undecided, and a plain no:
+  "Thank you for reaching out and for the opportunity to collaborate on the Glow Serum Launch!\n\nI'm interested in the campaign, but I'll need a bit of time to review my schedule and think it over. I will get back to you shortly with an update.",
+  "Thanks for thinking of me, but I'll have to pass on this one.",
 ];
+// Only these when SMOKE_ONLY is set (e.g. SMOKE_ONLY=last2) to keep a quick check cheap.
+if (process.env.SMOKE_ONLY === 'last2') cases.splice(0, cases.length - 2);
 console.log(`Live: ${g.label}\n`);
 for (const text of cases) {
   try {

@@ -263,6 +263,56 @@ Glowleaf Partnerships`);
   });
 });
 
+describe('Needs time, and refusals get a reply', () => {
+  const ASK = 'Thank you for reaching out and for the opportunity to collaborate on the Glow Serum Launch!\n\n'
+    + "I'm interested in the campaign, but I'll need a bit of time to review my schedule and think it over. I will get back to you shortly with an update.";
+  it('"I need time to think it over" → acknowledged, asked when they will decide, no yes/no demand, not counted as unclear', async () => {
+    const h = await Harness.create(); await h.upload();
+    await h.reply('INV-001', ASK);
+    const inv = await h.inv('INV-001');
+    expect(inv).toMatchObject({ state: 'AWAITING_REPLY', unclear_count: 0, time_ack_sent: 1 });
+    expect((await h.outbound('CLARIFY'))).toHaveLength(0);
+    const mail = (await h.sentTo('riya.kapoor@example.com')).at(-1).body;
+    expect(mail).toMatch(/^Hi Riya,\n\nOf course, take the time you need/);
+    expect(mail).toContain('roughly when you expect to get back to us');
+    expect(mail).toMatch(/stays open until \d{1,2}:\d\d [ap]m IST on \d{1,2} \w+/);
+    expect(mail).not.toMatch(/"Yes"|"No"/);
+    // Saying it again sends nothing more; a later yes still confirms.
+    await h.reply('INV-001', 'Still checking my calendar, will get back to you.');
+    expect((await h.outbound('TIME_ACK'))).toHaveLength(1);
+    await h.reply('INV-001', 'Yes, agreed!');
+    expect((await h.inv('INV-001'))).toMatchObject({ state: 'CONFIRMED', agreed_fee_paise: 1_000_000 });
+  });
+  it('a refusal gets a courteous check-in and the door stays open; a counter after it negotiates normally', async () => {
+    const h = await Harness.create(); await h.upload();
+    await h.reply('INV-001', 'Thanks, but I am not interested.');
+    expect((await h.inv('INV-001'))).toMatchObject({ state: 'AWAITING_REPLY', decline_check_sent: 1 });
+    const mail = (await h.sentTo('riya.kapoor@example.com')).at(-1).body;
+    expect(mail).toContain("could we ask what didn't work for you? If it's the fee or the timing, just reply");
+    await h.reply('INV-001', 'Honestly the fee is low. Could you do 13k?');
+    expect((await h.inv('INV-001'))).toMatchObject({ state: 'NEGOTIATING', last_offer_paise: 1_300_000 });
+  });
+  it('a second no closes it with a thank-you; silence after the check-in closes it at the cutoff as the creator\'s no', async () => {
+    const h = await Harness.create(); await h.upload(syntheticFourSpec());
+    await h.reply('INV-001', 'Thanks, but I am not interested.');
+    await h.reply('INV-001', 'No thanks, it is not for me.');
+    expect((await h.inv('INV-001'))).toMatchObject({ state: 'DECLINED', terminal_reason: 'creator_declined' });
+    expect((await h.sentTo('riya.kapoor@example.com')).at(-1).body).toContain("We've closed this one");
+    await h.reply('INV-002', 'Not interested, sorry.');
+    await h.advance(120);
+    expect((await h.inv('INV-002'))).toMatchObject({ state: 'DECLINED', terminal_reason: 'creator_declined' });
+    expect((await h.sentTo('arjun.mehta@example.com')).map(m => m.body.split('\n')[2])).toEqual([
+      'We love your content and would be thrilled to have you join our Glow Serum Launch - SYNTHETIC DEMO campaign!',
+      'Thank you for letting us know, and for considering our Glow Serum Launch - SYNTHETIC DEMO campaign.']); // no reminder, no second email
+  });
+  it('an opt-out still gets no email at all', async () => {
+    const h = await Harness.create(); await h.upload();
+    await h.reply('INV-001', 'Please stop emailing me.');
+    expect((await h.inv('INV-001'))).toMatchObject({ state: 'DECLINED', terminal_reason: 'opt_out' });
+    expect((await h.sentTo('riya.kapoor@example.com'))).toHaveLength(1);
+  });
+});
+
 describe('Overview dashboard numbers', () => {
   it('counts outcomes, replies, emails and spend across campaigns from real records', async () => {
     const h = await Harness.create(); await h.upload(syntheticFourSpec());
@@ -270,10 +320,10 @@ describe('Overview dashboard numbers', () => {
     await h.reply('INV-001', 'Yes, agreed');
     await h.reply('INV-002', 'Thanks, but I am not interested.');
     const d = await dashboardView(h.app);
-    expect(d).toMatchObject({ campaigns: 1, creators: 4, confirmed: 1, replied: 2, open: 2,
-      outcomes: { confirmed: 1, declined: 1, awaiting: 2, negotiating: 0, noResponse: 0, escalated: 0 },
+    expect(d).toMatchObject({ campaigns: 1, creators: 4, confirmed: 1, replied: 2, open: 3,
+      outcomes: { confirmed: 1, declined: 0, awaiting: 3, negotiating: 0, noResponse: 0, escalated: 0 }, // Arjun got a check-in; still open
       spend: '₹12,000', avgDeal: '₹12,000', standardOfConfirmed: '₹10,000', aboveStandard: '₹2,000' });
-    expect(d.emails).toMatchObject({ sent: 6, failed: 0, repliesRead: 3 }); // 4 openings + offer + confirmation
+    expect(d.emails).toMatchObject({ sent: 7, failed: 0, repliesRead: 3 }); // 4 openings + offer + confirmation + check-in
   });
 });
 

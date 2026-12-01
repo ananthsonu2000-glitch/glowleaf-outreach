@@ -13,7 +13,8 @@ const OPT_OUT = /\b(unsubscribe|stop (emailing|contacting|messaging|sending)|do 
 const EXCL = /\bexclusiv\w*/i;
 const ADS = /\b(ad rights|ads? usage|usage rights|paid (usage|media|ads?|promotion|partnership)|whitelist\w*|run (it |them )?as (an )?ads?|reuse|re-use|repurpos\w*)\b/i;
 const PAY = /\b(advance|upfront|up-front|payment terms|net ?\d{1,2}|paid within)\b/i;
-const LOWEST = /\b(the least|at least|lowest|minimum|bare minimum|go (down|up)? ?to|come down to|bring it down|can do|could do|ready to (do|go)|willing to (do|go)|would accept|i'?d accept|settle (for|at))\b/i;
+const NEEDS_TIME = /\b(need (a bit of |some |a little |more )?time|give me (a few days|some time|a day|time)|think (it )?(over|about it)|let me (think|check|get back)|review my schedule|check my (schedule|calendar|availability)|get back to you|will let you know|i'?ll let you know|need to discuss|talk to my (team|manager|agent))\b/i;
+const LOWEST =/\b(the least|at least|lowest|minimum|bare minimum|go (down|up)? ?to|come down to|bring it down|can do|could do|ready to (do|go)|willing to (do|go)|would accept|i'?d accept|settle (for|at))\b/i;
 const USUAL = /\b(usually|normally|typically|generally|my (usual|normal|standard|regular) (rate|fee|charge|price)|i charge)\b/i;
 
 export class FixtureInterpreter implements Interpreter {
@@ -92,6 +93,13 @@ export class FixtureInterpreter implements Interpreter {
           x.assent.unconditional = false;
         }
       }
+    }
+
+    // Undecided and asking for time, with no yes, no, figure or condition: "let me think it over".
+    const timeS = sents.find(s => NEEDS_TIME.test(s));
+    if (timeS && !x.assent.present && !x.decline.present && !x.requested_amount.present && !x.material_conditions.length && !x.opt_out.present) {
+      x.needs_time = { present: true, evidence: timeS };
+      x.intents.push('OTHER');
     }
 
     if (!x.intents.length) { x.intents = ['UNCLEAR']; x.uncertain = true; }

@@ -8,12 +8,19 @@ export interface InviteSnapshot {
   lastOfferPaise: number | null;
   capCounterUsed: boolean;
   unclearCount: number;
+  /** We already acknowledged a "need some time" reply. */
+  timeAcked?: boolean;
+  /** We already answered a refusal with one courteous check-in. */
+  declineChecked?: boolean;
 }
 
 export type Decision =
   | { kind: 'OPT_OUT'; rule: string; evidence: string }
   | { kind: 'CONFIRM'; rule: string; feePaise: number; evidence: string }
-  | { kind: 'DECLINE'; rule: string; reason: string; politeRefusal: boolean; evidence?: string }
+  | { kind: 'DECLINE'; rule: string; reason: string; politeRefusal: boolean; closingThanks?: boolean; evidence?: string }
+  | { kind: 'DECLINE_CHECK'; rule: string; evidence: string }
+  | { kind: 'TIME_ACK'; rule: string; evidence: string }
+  | { kind: 'WAIT'; rule: string }
   | { kind: 'ESCALATE'; rule: string; reason: string; conditions: { kind: ConditionKind; evidence: string }[] }
   | { kind: 'OFFER'; rule: string; offerPaise: number; offerKind: 'REQUESTED' | 'CAP' | 'STANDARD_REAFFIRM' | 'TERMS'; termsWording?: { kind: ConditionKind; text: string }[] }
   | { kind: 'CLARIFY'; rule: string; about: 'fee' | 'general' };
@@ -33,8 +40,13 @@ export function decide(inv: InviteSnapshot, x: Interpretation, terms: ApprovedTe
   if (x.optOut) return { kind: 'OPT_OUT', rule: 'R1 opt-out: suppress globally, close DECLINED', evidence: x.optOut.evidence };
 
   // 2. Explicit unconditional refusal (a refusal tied to a condition is a negotiation / rights question).
-  if (x.decline?.unconditional && x.conditions.length === 0 && !x.requested)
-    return { kind: 'DECLINE', rule: 'R2 unconditional refusal → DECLINED', reason: 'creator_declined', politeRefusal: false, evidence: x.decline.evidence };
+  //    The first one gets a courteous check-in that keeps the door open; a second one closes it with a thank-you.
+  //    With no answer to the check-in, the invitation closes DECLINED at the cutoff.
+  if (x.decline?.unconditional && x.conditions.length === 0 && !x.requested) {
+    if (!inv.declineChecked)
+      return { kind: 'DECLINE_CHECK', rule: 'R2 refusal → one courteous check-in (fee or timing?); invitation stays open', evidence: x.decline.evidence };
+    return { kind: 'DECLINE', rule: 'R2 refusal confirmed after check-in → DECLINED with a thank-you', reason: 'creator_declined', politeRefusal: false, closingThanks: true, evidence: x.decline.evidence };
+  }
 
   // 3. Material conditions: escalate anything the manager hasn't pre-approved wording for — even alongside a yes or a price.
   if (x.conditions.length) {
@@ -77,6 +89,13 @@ function commercial(inv: InviteSnapshot, x: Interpretation): Decision {
     if (a < std) return { kind: 'OFFER', rule: 'R5 below-standard request → reaffirm standard fee', offerPaise: std, offerKind: 'STANDARD_REAFFIRM' };
     if (a <= max) return { kind: 'OFFER', rule: 'R5 request within [standard, max] → offer exact amount, await acceptance', offerPaise: a, offerKind: 'REQUESTED' };
     return aboveCap(inv);
+  }
+
+  // 6b. Undecided and asking for time: acknowledge once, ask when they expect to decide, keep the offer open.
+  //     Not an unclear reply, so it never counts toward the one-clarification limit.
+  if (x.needsTime && !x.assent && !x.decline) {
+    if (!inv.timeAcked) return { kind: 'TIME_ACK', rule: 'R7b needs time → acknowledge, ask when they expect to decide; offer stays open', evidence: x.needsTime.evidence };
+    return { kind: 'WAIT', rule: 'R7b needs time again → already acknowledged; waiting for their decision' };
   }
 
   // 6/7. Everything else is unclear: one focused clarification, then DECLINED.

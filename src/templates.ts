@@ -76,6 +76,41 @@ Wonderful, you're confirmed for our ${c.name} campaign!
 To recap: a fee of ${formatInr(feePaise)} for ${terms(inv)}. Our brand manager will be in touch shortly with the next steps. We can't wait to see what you create.${sign}`;
 }
 
+/** "1 December at 3:04 pm IST": when the offer window closes, in Indian time. */
+export function closesAt(ms: number) {
+  const d = new Date(ms);
+  const day = d.toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', day: 'numeric', month: 'long' });
+  const time = d.toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', hour: 'numeric', minute: '2-digit', hour12: true }).toLowerCase();
+  return `${time} IST on ${day}`;
+}
+
+/** The creator is interested but needs time: no pressure, ask when they expect to decide, say how long the offer stays open. */
+export function needsTime(inv: InviteView, c: CampaignView, offerPaise: number, closesAtMs: number) {
+  return `Hi ${first(inv)},
+
+Of course, take the time you need, and thank you for letting us know you're interested!
+
+Could you let us know roughly when you expect to get back to us? Our offer of ${formatInr(offerPaise)} for ${terms(inv)} stays open until ${closesAt(closesAtMs)}. Whenever your thoughts are clear, just reply to this email.${sign}`;
+}
+
+/** First refusal: thank them, and gently check whether the fee or the timing is the problem. No reply needed if it's a firm no. */
+export function declineCheck(inv: InviteView, c: CampaignView) {
+  return `Hi ${first(inv)},
+
+Thank you for letting us know, and for considering our ${c.name} campaign.
+
+Before we close this one, could we ask what didn't work for you? If it's the fee or the timing, just reply and we'll see what we can do. If it's simply not the right fit this time, there's no need to reply and we'll close it on our side.${sign}`;
+}
+
+/** Refusal confirmed after the check-in. */
+export function declineThanks(inv: InviteView, c: CampaignView) {
+  return `Hi ${first(inv)},
+
+Thank you for getting back to us, we completely understand. We've closed this one for our ${c.name} campaign.
+
+We truly love your content and hope to work together on a future campaign.${sign}`;
+}
+
 export function politeRefusal(inv: InviteView, c: CampaignView, maxPaise: number) {
   return `Hi ${first(inv)},
 
@@ -116,7 +151,8 @@ export type SummaryRow = {
   standard_fee_paise?: number; last_offer_paise?: number | null; terminal_reason?: string | null;
 };
 
-const STATE_TEXT: Record<string, string> = { CONFIRMED: 'Confirmed', DECLINED: 'Declined', NO_RESPONSE: 'No response', ESCALATED: 'Escalated - needs your decision' };
+const STATE_TEXT: Record<string, string> = {
+  AWAITING_REPLY: 'Awaiting reply', NEGOTIATING: 'Negotiating', CONFIRMED: 'Confirmed', DECLINED: 'Declined', NO_RESPONSE: 'No response', ESCALATED: 'Escalated - needs your decision' };
 const REASON_TEXT: Record<string, string> = {
   creator_assent: 'the creator accepted in writing',
   creator_declined: 'the creator said no',

@@ -357,13 +357,13 @@ const fmtClock = iso => iso ? new Date(iso).toLocaleTimeString('en-IN', { timeZo
 // The last email we sent this creator, so a row shows what it is waiting on.
 const stepText = s => {
   if (!s) return '';
-  const what = { OPENING: 'Opening offer', REMINDER: 'Reminder', OFFER: 'New offer', CAP_COUNTER: 'Final counter at the maximum', CLARIFY: 'Asked to confirm one fee', CONFIRMATION: 'Confirmation', POLITE_REFUSAL: 'Polite refusal' }[s.kind] ?? s.kind;
+  const what = { OPENING: 'Opening offer', REMINDER: 'Reminder', OFFER: 'New offer', CAP_COUNTER: 'Final counter at the maximum', CLARIFY: 'Asked to clarify', CONFIRMATION: 'Confirmation', POLITE_REFUSAL: 'Polite refusal', TIME_ACK: 'Gave them time; asked when they\'ll decide', DECLINE_CHECK: 'Asked what didn\'t work', DECLINE_THANKS: 'Thank-you' }[s.kind] ?? s.kind;
   const how = { SENT: 'sent', QUEUED: 'queued', SENDING: 'sending', UNCERTAIN: 'send unconfirmed', FAILED: 'failed to send', CANCELLED: 'cancelled' }[s.status] ?? s.status.toLowerCase();
   return `${what} ${how}`;
 };
 const label = s => ({ AWAITING_REPLY: 'Awaiting reply', NEGOTIATING: 'Negotiating', CONFIRMED: 'Confirmed', DECLINED: 'Declined', NO_RESPONSE: 'No response', ESCALATED: 'Escalated', RUNNING: 'Running', COMPLETE: 'Summary sent' }[s] ?? (s ? s.charAt(0) + s.slice(1).toLowerCase().replace(/_/g, ' ') : ''));
 const st = s => `<span class="st st-${esc(s)}">${esc(label(s))}</span>`;
-const kindName = k => ({ OPENING: 'Opening offer', OFFER: 'Offer', CAP_COUNTER: 'Counter at maximum', CLARIFY: 'Clarification', REMINDER: 'Reminder', CONFIRMATION: 'Confirmation', POLITE_REFUSAL: 'Polite refusal', ESCALATION: 'Escalation to manager', SUMMARY: 'Summary to manager', DIAGNOSTIC: 'Roster diagnostic' }[k] ?? k);
+const kindName = k => ({ OPENING: 'Opening offer', OFFER: 'Offer', CAP_COUNTER: 'Counter at maximum', CLARIFY: 'Clarification', REMINDER: 'Reminder', CONFIRMATION: 'Confirmation', POLITE_REFUSAL: 'Polite refusal', TIME_ACK: 'Needs time: acknowledged', DECLINE_CHECK: 'Refusal check-in', DECLINE_THANKS: 'Closing thank-you', ESCALATION: 'Escalation to manager', SUMMARY: 'Summary to manager', DIAGNOSTIC: 'Roster diagnostic' }[k] ?? k);
 const reasonText = r => r ? r.replace(/_/g, ' ') : '';
 const api = async (path, body) => {
   const r = await fetch(path, body ? { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : {});

@@ -13,6 +13,8 @@ export interface Interpretation {
   assent: { unconditional: boolean; amountPaise: number | null; refersToLast: boolean; evidence: string } | null;
   requested: { paise: number; isQuestion: boolean; evidence: string } | null;
   feeAmbiguous: string | null;
+  /** The creator has not decided and needs time ("let me check my schedule and get back to you"). */
+  needsTime: { evidence: string } | null;
   uncertain: boolean;
   notes: string[];
 }
@@ -46,7 +48,11 @@ export function validateExtraction(raw: unknown, fresh: string, offeredPaise: nu
   if (!parsed.success) return { ok: false, error: `schema: ${parsed.error.issues.slice(0, 3).map(i => `${i.path.join('.')} ${i.message}`).join('; ')}` };
   const x = parsed.data;
   const notes: string[] = [];
-  const out: Interpretation = { optOut: null, decline: null, conditions: [], assent: null, requested: null, feeAmbiguous: null, uncertain: x.uncertain, notes };
+  const out: Interpretation = { optOut: null, decline: null, conditions: [], assent: null, requested: null, feeAmbiguous: null, needsTime: null, uncertain: x.uncertain, notes };
+  if (x.needs_time.present) {
+    if (spanOk(x.needs_time.evidence, fresh)) out.needsTime = { evidence: x.needs_time.evidence };
+    else notes.push('needs_time claimed without verbatim evidence: ignored');
+  }
 
   // Opt-out
   if (x.opt_out.present) {

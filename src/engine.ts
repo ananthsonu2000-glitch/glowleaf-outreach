@@ -15,7 +15,7 @@ import * as T from './templates.js';
 
 export const OPEN_STATES = ['AWAITING_REPLY', 'NEGOTIATING'];
 export const TERMINAL = ['CONFIRMED', 'DECLINED', 'NO_RESPONSE', 'ESCALATED'];
-const CREATOR_GUARDED = ['OPENING', 'OFFER', 'CLARIFY', 'REMINDER'];
+const CREATOR_GUARDED = ['OPENING', 'OFFER', 'CLARIFY', 'REMINDER', 'TIME_ACK', 'DECLINE_CHECK'];
 
 export interface EngineOptions {
   systemFrom: string;
@@ -278,7 +278,8 @@ export class Engine {
       if (!interp) {
         decision = { kind: 'ESCALATE', rule: 'technical: interpretation failed → ESCALATED to manager', reason: 'technical:interpretation_failed', conditions: [] };
       } else {
-        decision = decide({ standardFeePaise: cur.standard_fee_paise, maxFeePaise: cur.max_fee_paise, lastOfferPaise: cur.last_offer_paise, capCounterUsed: !!cur.cap_counter_used, unclearCount: cur.unclear_count },
+        decision = decide({ standardFeePaise: cur.standard_fee_paise, maxFeePaise: cur.max_fee_paise, lastOfferPaise: cur.last_offer_paise, capCounterUsed: !!cur.cap_counter_used, unclearCount: cur.unclear_count,
+          timeAcked: !!cur.time_ack_sent, declineChecked: !!cur.decline_check_sent },
           interp, JSON.parse(camp.terms_json));
       }
       await this.db.run(`INSERT INTO interpretations(inbound_id, invite_pk, adapter, attempts, raw_json, validated_json, error, rule, decision_json, created_at) VALUES(?,?,?,?,?,?,?,?,?,?)`,
@@ -313,8 +314,21 @@ export class Engine {
       case 'DECLINE': {
         const v = await this.transition(inv, { state: 'DECLINED', terminal_reason: d.reason, unclear_count: d.reason === 'unclear_after_clarification' ? inv.unclear_count + 1 : inv.unclear_count });
         if (d.politeRefusal) await creatorMail('POLITE_REFUSAL', T.politeRefusal(inv, camp, inv.max_fee_paise), v, null, d.rule);
+        if (d.closingThanks) await creatorMail('DECLINE_THANKS', T.declineThanks(inv, camp), v, null, d.rule);
         return;
       }
+      case 'DECLINE_CHECK': {
+        const v = await this.transition(inv, { decline_check_sent: 1 });
+        await creatorMail('DECLINE_CHECK', T.declineCheck(inv, camp), v, null, d.rule);
+        return;
+      }
+      case 'TIME_ACK': {
+        const v = await this.transition(inv, { time_ack_sent: 1 });
+        await creatorMail('TIME_ACK', T.needsTime(inv, camp, inv.last_offer_paise ?? inv.standard_fee_paise, camp.cutoff_at), v, inv.last_offer_paise, d.rule);
+        return;
+      }
+      case 'WAIT':
+        return; // already acknowledged; the decision is recorded and we wait for their answer
       case 'ESCALATE': {
         await this.transition(inv, { state: 'ESCALATED', terminal_reason: d.reason });
         const tech = d.reason.startsWith('technical');
@@ -399,7 +413,8 @@ export class Engine {
         }
         if (now >= camp.cutoff_at) {
           for (const inv of await this.db.all(`SELECT * FROM invites WHERE campaign_id = ? AND state IN ('AWAITING_REPLY','NEGOTIATING')`, camp.id)) {
-            if (inv.human_replied) await this.transition(inv, { state: 'DECLINED', terminal_reason: 'offer_expired_without_assent' });
+            if (inv.decline_check_sent) await this.transition(inv, { state: 'DECLINED', terminal_reason: 'creator_declined' }); // said no, didn't reopen
+            else if (inv.human_replied) await this.transition(inv, { state: 'DECLINED', terminal_reason: 'offer_expired_without_assent' });
             else await this.transition(inv, { state: 'NO_RESPONSE', terminal_reason: 'no_human_reply' });
           }
         }
@@ -448,6 +463,7 @@ export class Engine {
     }
     if (o.kind === 'CONFIRMATION' && inv.state !== 'CONFIRMED') return `invite is ${inv.state}, not CONFIRMED`;
     if (o.kind === 'POLITE_REFUSAL' && !(inv.state === 'DECLINED' && inv.terminal_reason === 'above_cap_after_counter')) return 'refusal no longer matches invite state';
+    if (o.kind === 'DECLINE_THANKS' && !(inv.state === 'DECLINED' && inv.terminal_reason === 'creator_declined')) return 'thank-you no longer matches invite state';
     if (o.kind === 'ESCALATION' && inv.state !== 'ESCALATED') return 'invite not escalated';
     return null;
   }

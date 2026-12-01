@@ -124,7 +124,7 @@ describe('3. Escalations and covered terms', () => {
 describe('4. Clarification, silence and expiry', () => {
   it('two unclear replies → one clarification then DECLINED', async () => {
     const h = await Harness.create(); await h.upload();
-    await h.reply('INV-001', 'Hmm, let me think about it.');
+    await h.reply('INV-001', 'Hmm, interesting.');
     expect((await h.outbound('CLARIFY'))).toHaveLength(1);
     await h.reply('INV-001', 'Maybe. Not sure honestly.');
     expect((await h.inv('INV-001'))).toMatchObject({ state: 'DECLINED', terminal_reason: 'unclear_after_clarification' });
@@ -231,6 +231,7 @@ describe('7. Idempotency, matching and recovery', () => {
   it('a changed roster after the campaign finished starts run 2 with its own window and summary', async () => {
     const h = await Harness.create(); await h.upload();
     await h.reply('INV-001', 'Thanks, but I am not interested.');
+    await h.reply('INV-001', 'No, it is not for me, thanks.'); // firm no after the check-in → closed
     expect((await h.summary())).toHaveLength(1);
     const more = syntheticFourSpec('Glow Serum Launch'); // same campaign name and manager, more creators
     const r = await h.upload(more);

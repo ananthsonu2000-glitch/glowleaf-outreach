@@ -33,6 +33,9 @@ Rules:
 - fee_ambiguous=true only when the creator's position is genuinely unclear after reading for context: e.g. a bare range with no indication of what they'd accept ("12-15k"), "maybe 12, maybe 15, not sure", non-rupee currencies, or numbers you cannot read.
 - opt_out: the creator asks not to be emailed/contacted again.
 - decline: the creator refuses. unconditional=false if the refusal depends on a condition.
+- needs_time: the creator has not decided yet and says they need time, e.g. to think it over, check their schedule
+  or talk to their team, and/or that they will get back to us later. This is NOT unclear: set uncertain=false.
+  Do not also set assent or decline for it. Evidence is the verbatim sentence that says so.
 - uncertain=true if the reply's meaning is unclear.`;
 
 /** Best first. Used after GEMINI_MODEL when GEMINI_FALLBACK_MODELS is not set. */

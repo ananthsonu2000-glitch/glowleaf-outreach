@@ -83,6 +83,8 @@ CREATE TABLE IF NOT EXISTS invites (
   UNIQUE (campaign_id, invite_id)
 );
 CREATE INDEX IF NOT EXISTS invites_email ON invites(creator_email);
+ALTER TABLE invites ADD COLUMN IF NOT EXISTS time_ack_sent BIGINT NOT NULL DEFAULT 0;      -- "needs time" acknowledged
+ALTER TABLE invites ADD COLUMN IF NOT EXISTS decline_check_sent BIGINT NOT NULL DEFAULT 0; -- refusal answered with a check-in
 
 CREATE TABLE IF NOT EXISTS suppressions (
   email TEXT PRIMARY KEY,
