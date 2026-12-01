@@ -299,6 +299,13 @@ describe('Fees are read in context, not counted', () => {
     expect(s.calls[0].offeredPaise).toEqual([1_000_000]); // the model is told what we already offered, never the max
   });
 
+  it('fixture: a stated minimum is an ask (not a yes), and "Yes, agreed" that repeats our offer confirms it', async () => {
+    const h = await Harness.create({ interpreter: new FixtureInterpreter() }); await h.upload();
+    await h.reply('INV-001', 'Hi! I usually charge 15,000 but the least I can do is 13,000.');
+    expect((await h.inv('INV-001'))).toMatchObject({ state: 'NEGOTIATING', last_offer_paise: 1_300_000, unclear_count: 0 });
+    await h.reply('INV-001', 'Yes, agreed. 13,000 works for me.');
+    expect((await h.inv('INV-001'))).toMatchObject({ state: 'CONFIRMED', agreed_fee_paise: 1_300_000 });
+  });
   it('the fixture interpreter reads the same reply the same way', async () => {
     const h = await Harness.create({ interpreter: new FixtureInterpreter() }); await h.upload();
     await h.reply('INV-001', 'I usually charge 15,000 but the least I can go up to is 13,000.');

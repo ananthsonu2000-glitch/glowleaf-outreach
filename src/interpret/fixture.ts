@@ -67,8 +67,10 @@ export class FixtureInterpreter implements Interpreter {
     const position = lowest.length ? lowest.reduce((a, b) => (findAmounts(a.amount_text)[0].paise <= findAmounts(b.amount_text)[0].paise ? a : b))
       : new Set(asks.map(m => findAmounts(m.amount_text)[0].paise)).size === 1 ? asks[0] : null;
 
-    // Clear assent: an assent sentence that is not a question and not conditional.
-    const assentS = sents.find(s => (ASSENT.test(s) || (COMMIT_WITH_AMOUNT.test(s) && findAmounts(s).length > 0)) && !s.trim().endsWith('?') && !/^\s*(no|nope)\b/i.test(s));
+    // Clear assent: an assent sentence that is not a question and not conditional. A sentence stating a usual rate
+    // or a minimum ("I usually charge 15k, the least I can do is 13k") is a negotiating position, not agreement.
+    const assentS = sents.find(s => (ASSENT.test(s) || (COMMIT_WITH_AMOUNT.test(s) && findAmounts(s).length > 0)) && !s.trim().endsWith('?')
+      && !/^\s*(no|nope)\b/i.test(s) && !USUAL.test(s) && !/\b(the least|lowest|minimum|at least)\b/i.test(s));
     if (assentS && !declineS) {
       const amt = findAmounts(assentS)[0];
       const conditional = CONDITIONAL.test(assentS) || x.material_conditions.length > 0;
@@ -77,7 +79,9 @@ export class FixtureInterpreter implements Interpreter {
     }
 
     // A request/ask for an amount (question, counter or insistence), when not a straight commitment.
-    if (!x.assent.present || x.assent.amount_text === null) {
+    // Repeating only our own offer ("Yes, agreed. 13,000 works for me.") is not a new ask.
+    const onlyOurOffer = x.amounts_mentioned.length > 0 && x.amounts_mentioned.every(m => m.role === 'OUR_OFFER');
+    if ((!x.assent.present || x.assent.amount_text === null) && !onlyOurOffer) {
       const askS = position ? amountSents.find(a => a.amts.some(m => m.text === position.amount_text))
         : amountSents.find(a => ASK.test(a.s) || a.s.trim().endsWith('?') || /\b(need|want|charge|rate|fee|for)\b/i.test(a.s));
       if (askS && (position || ASK.test(askS.s) || askS.s.trim().endsWith('?') || /\b(need|want|charge|rate|fee|for)\b/i.test(askS.s))) {
